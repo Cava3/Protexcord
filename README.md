@@ -85,4 +85,6 @@ Voir [AGENTS.md](AGENTS.md) pour l'architecture et les conventions du projet.
 
 ## Licence
 
-MIT (ou à définir selon vos préférences).
+Ce projet est distribué sous licence **GNU Affero General Public License v3.0** (`AGPL-3.0-or-later`). Voir le fichier [LICENSE](LICENSE) pour plus de détails.
+
+Toute utilisation (y compris commerciale) et toute modification sont autorisées, à condition que les versions dérivées — y compris celles exploitées comme service en ligne (SaaS) — restent open source sous la même licence.
