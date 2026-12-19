@@ -1,0 +1,24 @@
+[Unit]
+Description=Protexcord - Passerelle Somfy Protexiom vers Discord
+After=network-online.target dnsmasq.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=protexcord
+Group=protexcord
+WorkingDirectory=/opt/protexcord
+EnvironmentFile=/etc/protexcord/protexcord.env
+ExecStart=/opt/protexcord/.venv/bin/protexcord --env-file /etc/protexcord/protexcord.env
+Restart=always
+RestartSec=5
+
+# Durcissement minimal compatible Raspberry Pi OS
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/misc
+
+[Install]
+WantedBy=multi-user.target
