@@ -1,0 +1,22 @@
+[Unit]
+Description=Protexcord - Tunnel ngrok pour webhook Twilio WhatsApp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=protexcord
+Group=protexcord
+Environment=HOME=/var/lib/protexcord
+StateDirectory=protexcord
+ExecStart=/usr/local/bin/ngrok start protexcord-whatsapp --config /etc/protexcord/ngrok.yml
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

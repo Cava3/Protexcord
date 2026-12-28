@@ -1,6 +1,6 @@
 [Unit]
-Description=Protexcord - Passerelle Somfy Protexiom vers Discord
-After=network-online.target dnsmasq.service
+Description=Protexcord - Passerelle Somfy Protexiom vers Discord / WhatsApp (Twilio)
+After=network-online.target dnsmasq.service protexcord-ngrok.service
 Wants=network-online.target
 
 [Service]
@@ -12,6 +12,7 @@ EnvironmentFile=/etc/protexcord/protexcord.env
 ExecStart=/opt/protexcord/.venv/bin/protexcord --env-file /etc/protexcord/protexcord.env
 Restart=always
 RestartSec=5
+StateDirectory=protexcord
 
 # Durcissement minimal compatible Raspberry Pi OS
 NoNewPrivileges=true

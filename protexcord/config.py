@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 TargetType = Literal["channel", "user"]
+
+_E164_CLEAN_RE = re.compile(r"[\s.\-()]")
+_E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
 
 class ConfigError(ValueError):
@@ -49,6 +53,40 @@ def _parse_float(
     return result
 
 
+def normalize_whatsapp_address(raw: str, *, field_name: str = "Numéro WhatsApp") -> str:
+    """Normalise un numéro au format Twilio ``whatsapp:+<E.164>``."""
+    value = raw.strip()
+    if value.lower().startswith("whatsapp:"):
+        value = value[len("whatsapp:") :].strip()
+    value = _E164_CLEAN_RE.sub("", value)
+    if not _E164_RE.match(value):
+        raise ConfigError(
+            f"{field_name} invalide (format international E.164 attendu, ex. +33612345678 ; "
+            f"reçu : {raw!r})."
+        )
+    return f"whatsapp:{value}"
+
+
+def parse_whatsapp_recipients(raw: str) -> tuple[str, ...]:
+    """Parse une liste de destinataires WhatsApp séparés par des virgules."""
+    parts = [item.strip() for item in re.split(r"[,;]", raw) if item.strip()]
+    seen: list[str] = []
+    for part in parts:
+        normalized = normalize_whatsapp_address(part, field_name="WHATSAPP_RECIPIENTS")
+        if normalized not in seen:
+            seen.append(normalized)
+    return tuple(seen)
+
+
+def _normalize_webhook_path(raw: str) -> str:
+    path = raw.strip() or "/webhooks/twilio/whatsapp"
+    if not path.startswith("/"):
+        path = f"/{path}"
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return path
+
+
 def load_env_file(path: Path) -> None:
     """Charge un fichier KEY=VALUE simple dans os.environ sans écraser l'existant."""
     if not path.is_file():
@@ -82,15 +120,34 @@ def _load_card(card_json: str, card_file: str) -> dict[str, str]:
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Carte d'authentification JSON invalide : {exc}") from exc
     if not isinstance(data, dict):
-        raise ConfigError("La carte d'authentification doit être un objet JSON {\"A1\": \"1234\"}.")
+        raise ConfigError('La carte d\'authentification doit être un objet JSON {"A1": "1234"}.')
     return {str(k).strip().upper(): str(v).strip() for k, v in data.items()}
 
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    discord_bot_token: str
-    discord_target_type: TargetType
-    discord_target_id: int
+    discord_bot_token: str = ""
+    discord_target_type: TargetType = "channel"
+    discord_target_id: int = 0
+    discord_enabled: bool = True
+
+    whatsapp_enabled: bool = False
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_whatsapp_from: str = ""
+    whatsapp_recipients: tuple[str, ...] = ()
+    twilio_content_sid: str | None = None
+    twilio_validate_signature: bool = True
+    twilio_webhook_host: str = "127.0.0.1"
+    twilio_webhook_port: int = 8080
+    twilio_webhook_path: str = "/webhooks/twilio/whatsapp"
+
+    ngrok_enabled: bool = False
+    ngrok_api_url: str = "http://127.0.0.1:4040"
+    ngrok_domain: str | None = None
+    ngrok_check_interval: float = 15.0
+    whatsapp_webhook_public_url: str | None = None
+    whatsapp_webhook_state_file: Path = Path("/var/lib/protexcord/ngrok_state.json")
 
     protexiom_host: str | None = None
     protexiom_port: int = 80
@@ -108,6 +165,15 @@ class Config:
     log_level: str = "INFO"
 
     @property
+    def enabled_channels(self) -> tuple[str, ...]:
+        channels: list[str] = []
+        if self.discord_enabled:
+            channels.append("discord")
+        if self.whatsapp_enabled:
+            channels.append("whatsapp")
+        return tuple(channels)
+
+    @property
     def has_auth(self) -> bool:
         return bool(self.protexiom_password and self.protexiom_card)
 
@@ -122,15 +188,98 @@ class Config:
         return f"{self.scheme}://{host}:{self.protexiom_port}"
 
     @classmethod
-    def from_env(cls, env_file: Path | None = None, *, require_discord: bool = True) -> Config:
+    def from_env(
+        cls,
+        env_file: Path | None = None,
+        *,
+        require_discord: bool | None = None,
+        require_notifiers: bool = True,
+    ) -> Config:
         if env_file is not None:
             load_env_file(env_file)
 
+        enforce_notifiers = require_notifiers if require_discord is None else require_discord
+
+        # --- WhatsApp / Twilio ---
+        whatsapp_enabled = _parse_bool(os.environ.get("WHATSAPP_ENABLED"), default=False)
+        twilio_account_sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+        twilio_auth_token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+        twilio_from_raw = os.environ.get("TWILIO_WHATSAPP_FROM", "").strip()
+        recipients_raw = os.environ.get("WHATSAPP_RECIPIENTS", "").strip()
+        twilio_content_sid = os.environ.get("TWILIO_CONTENT_SID", "").strip() or None
+        twilio_validate_signature = _parse_bool(
+            os.environ.get("TWILIO_VALIDATE_SIGNATURE"), default=True
+        )
+        twilio_webhook_host = (
+            os.environ.get("TWILIO_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        )
+        twilio_webhook_port = _parse_int(
+            "TWILIO_WEBHOOK_PORT", os.environ.get("TWILIO_WEBHOOK_PORT"), 8080, minimum=1
+        )
+        if twilio_webhook_port > 65535:
+            raise ConfigError(
+                f"TWILIO_WEBHOOK_PORT doit être <= 65535 (reçu : {twilio_webhook_port})."
+            )
+        twilio_webhook_path = _normalize_webhook_path(
+            os.environ.get("TWILIO_WEBHOOK_PATH", "/webhooks/twilio/whatsapp")
+        )
+
+        twilio_whatsapp_from = ""
+        whatsapp_recipients: tuple[str, ...] = ()
+
+        if whatsapp_enabled and enforce_notifiers:
+            if not twilio_account_sid:
+                raise ConfigError("TWILIO_ACCOUNT_SID est obligatoire quand WhatsApp est activé.")
+            if not twilio_auth_token:
+                raise ConfigError("TWILIO_AUTH_TOKEN est obligatoire quand WhatsApp est activé.")
+            if not twilio_from_raw:
+                raise ConfigError("TWILIO_WHATSAPP_FROM est obligatoire quand WhatsApp est activé.")
+            twilio_whatsapp_from = normalize_whatsapp_address(
+                twilio_from_raw, field_name="TWILIO_WHATSAPP_FROM"
+            )
+            if not recipients_raw:
+                raise ConfigError("WHATSAPP_RECIPIENTS est obligatoire quand WhatsApp est activé.")
+            whatsapp_recipients = parse_whatsapp_recipients(recipients_raw)
+            if not whatsapp_recipients:
+                raise ConfigError("WHATSAPP_RECIPIENTS doit contenir au moins un numéro valide.")
+        else:
+            if twilio_from_raw:
+                twilio_whatsapp_from = normalize_whatsapp_address(
+                    twilio_from_raw, field_name="TWILIO_WHATSAPP_FROM"
+                )
+            if recipients_raw:
+                whatsapp_recipients = parse_whatsapp_recipients(recipients_raw)
+
+        # --- ngrok ---
+        ngrok_api_url = (
+            os.environ.get("NGROK_API_URL", "http://127.0.0.1:4040").strip().rstrip("/")
+            or "http://127.0.0.1:4040"
+        )
+        ngrok_domain = os.environ.get("NGROK_DOMAIN", "").strip() or None
+        ngrok_check_interval = _parse_float(
+            "NGROK_CHECK_INTERVAL", os.environ.get("NGROK_CHECK_INTERVAL"), 15.0, minimum=5.0
+        )
+        webhook_public_url = (
+            os.environ.get("WHATSAPP_WEBHOOK_PUBLIC_URL", "").strip().rstrip("/") or None
+        )
+        ngrok_default = whatsapp_enabled and not webhook_public_url
+        ngrok_enabled = _parse_bool(os.environ.get("NGROK_ENABLED"), default=ngrok_default)
+        webhook_state_file = Path(
+            os.environ.get(
+                "WHATSAPP_WEBHOOK_STATE_FILE", "/var/lib/protexcord/ngrok_state.json"
+            ).strip()
+            or "/var/lib/protexcord/ngrok_state.json"
+        )
+
+        # --- Discord ---
         token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
         target_type_raw = os.environ.get("DISCORD_TARGET_TYPE", "channel").strip().lower()
         target_id_raw = os.environ.get("DISCORD_TARGET_ID", "").strip()
 
-        if require_discord:
+        discord_default = bool(token or target_id_raw or not whatsapp_enabled)
+        discord_enabled = _parse_bool(os.environ.get("DISCORD_ENABLED"), default=discord_default)
+
+        if discord_enabled and enforce_notifiers:
             if not token:
                 raise ConfigError("DISCORD_BOT_TOKEN est obligatoire.")
             if target_type_raw not in {"channel", "user"}:
@@ -149,6 +298,12 @@ class Config:
                 target_type_raw = "channel"
             target_id = int(target_id_raw) if target_id_raw.isdigit() else 0
 
+        if enforce_notifiers and not discord_enabled and not whatsapp_enabled:
+            raise ConfigError(
+                "Au moins un canal de notification doit être activé (Discord ou WhatsApp)."
+            )
+
+        # --- Protexiom ---
         host = os.environ.get("PROTEXIOM_HOST", "").strip() or None
         port = _parse_int("PROTEXIOM_PORT", os.environ.get("PROTEXIOM_PORT"), 80, minimum=1)
         if port > 65535:
@@ -181,6 +336,23 @@ class Config:
             discord_bot_token=token,
             discord_target_type=target_type_raw,  # type: ignore[arg-type]
             discord_target_id=target_id,
+            discord_enabled=discord_enabled,
+            whatsapp_enabled=whatsapp_enabled,
+            twilio_account_sid=twilio_account_sid,
+            twilio_auth_token=twilio_auth_token,
+            twilio_whatsapp_from=twilio_whatsapp_from,
+            whatsapp_recipients=whatsapp_recipients,
+            twilio_content_sid=twilio_content_sid,
+            twilio_validate_signature=twilio_validate_signature,
+            twilio_webhook_host=twilio_webhook_host,
+            twilio_webhook_port=twilio_webhook_port,
+            twilio_webhook_path=twilio_webhook_path,
+            ngrok_enabled=ngrok_enabled,
+            ngrok_api_url=ngrok_api_url,
+            ngrok_domain=ngrok_domain,
+            ngrok_check_interval=ngrok_check_interval,
+            whatsapp_webhook_public_url=webhook_public_url,
+            whatsapp_webhook_state_file=webhook_state_file,
             protexiom_host=host,
             protexiom_port=port,
             protexiom_use_https=use_https,

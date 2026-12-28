@@ -6,7 +6,9 @@ REPO_BRANCH="${PROTEXCORD_BRANCH:-main}"
 INSTALL_DIR="/opt/protexcord"
 ENV_DIR="/etc/protexcord"
 ENV_FILE="${ENV_DIR}/protexcord.env"
+NGROK_CONF="${ENV_DIR}/ngrok.yml"
 SERVICE_NAME="protexcord"
+NGROK_SERVICE_NAME="protexcord-ngrok"
 SERVICE_USER="protexcord"
 ETH_IFACE="${PROTEXCORD_ETH_IFACE:-eth0}"
 ETH_IP="192.168.50.1"
@@ -63,6 +65,52 @@ prompt_secret() {
   printf '%s' "$reply"
 }
 
+is_yes() {
+  local val="${1,,}"
+  [[ "$val" == "o" || "$val" == "oui" || "$val" == "y" || "$val" == "yes" ]]
+}
+
+install_ngrok() {
+  if command -v ngrok >/dev/null 2>&1; then
+    info "ngrok est déjà installé ($(command -v ngrok))."
+    return 0
+  fi
+
+  local arch=""
+  arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+  local url=""
+  case "$arch" in
+    armhf|armv7l|armv6l)
+      url="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-arm.tgz"
+      ;;
+    arm64|aarch64)
+      url="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-arm64.tgz"
+      ;;
+    amd64|x86_64)
+      url="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz"
+      ;;
+    *)
+      warn "Architecture '${arch}' non reconnue pour l'installation automatique de ngrok."
+      warn "Installez ngrok manuellement dans /usr/local/bin/ngrok."
+      return 1
+      ;;
+  esac
+
+  info "Téléchargement et installation de ngrok (${arch})..."
+  local tmp_tgz
+  tmp_tgz="$(mktemp /tmp/ngrok.XXXXXX.tgz)"
+  if curl -fsSL "$url" -o "$tmp_tgz" && $SUDO tar -xzf "$tmp_tgz" -C /usr/local/bin ngrok; then
+    $SUDO chmod 755 /usr/local/bin/ngrok
+    rm -f "$tmp_tgz"
+    info "ngrok installé dans /usr/local/bin/ngrok."
+    return 0
+  fi
+
+  rm -f "$tmp_tgz"
+  warn "Échec du téléchargement automatique de ngrok. Installez-le manuellement dans /usr/local/bin/ngrok."
+  return 1
+}
+
 info "Installation de Protexcord..."
 
 if [[ ! -r /dev/tty && ! -t 0 ]]; then
@@ -72,7 +120,7 @@ fi
 
 info "Installation des paquets système requis..."
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq python3 python3-venv python3-pip git dnsmasq iproute2
+$SUDO apt-get install -y -qq python3 python3-venv python3-pip git dnsmasq iproute2 curl tar
 
 info "Configuration de l'interface Ethernet directe (${ETH_IFACE} -> ${ETH_IP}/${ETH_PREFIX})..."
 configure_eth_static() {
@@ -161,36 +209,117 @@ $SUDO "${INSTALL_DIR}/.venv/bin/pip" install "$INSTALL_DIR" >/dev/null
 echo ""
 info "Configuration de Protexcord"
 echo "------------------------------------------------------------"
+echo "Canaux de notification disponibles :"
+echo "  1) Discord uniquement"
+echo "  2) WhatsApp (Twilio + ngrok) uniquement"
+echo "  3) Discord et WhatsApp"
+
+CHANNEL_CHOICE=""
+while [[ "$CHANNEL_CHOICE" != "1" && "$CHANNEL_CHOICE" != "2" && "$CHANNEL_CHOICE" != "3" ]]; do
+  CHANNEL_CHOICE="$(prompt_value "Choix du canal (1/2/3)" "1")"
+done
+
+DISCORD_ENABLED="false"
+WHATSAPP_ENABLED="false"
+if [[ "$CHANNEL_CHOICE" == "1" || "$CHANNEL_CHOICE" == "3" ]]; then
+  DISCORD_ENABLED="true"
+fi
+if [[ "$CHANNEL_CHOICE" == "2" || "$CHANNEL_CHOICE" == "3" ]]; then
+  WHATSAPP_ENABLED="true"
+fi
 
 DISCORD_BOT_TOKEN=""
-while [[ -z "$DISCORD_BOT_TOKEN" ]]; do
-  DISCORD_BOT_TOKEN="$(prompt_secret "Token du bot Discord (saisie masquée)")"
-  if [[ -z "$DISCORD_BOT_TOKEN" ]]; then
-    warn "Le token du bot Discord est obligatoire."
-  fi
-done
-
-DISCORD_TARGET_TYPE=""
-while [[ "$DISCORD_TARGET_TYPE" != "channel" && "$DISCORD_TARGET_TYPE" != "user" ]]; do
-  DISCORD_TARGET_TYPE="$(prompt_value "Destination des alertes (channel ou user)" "channel")"
-  DISCORD_TARGET_TYPE="${DISCORD_TARGET_TYPE,,}"
-  if [[ "$DISCORD_TARGET_TYPE" != "channel" && "$DISCORD_TARGET_TYPE" != "user" ]]; then
-    warn "Veuillez saisir 'channel' (salon) ou 'user' (message privé)."
-  fi
-done
-
+DISCORD_TARGET_TYPE="channel"
 DISCORD_TARGET_ID=""
-while [[ ! "$DISCORD_TARGET_ID" =~ ^[0-9]+$ ]]; do
-  if [[ "$DISCORD_TARGET_TYPE" == "channel" ]]; then
-    DISCORD_TARGET_ID="$(prompt_value "ID numérique du salon Discord")"
-  else
-    DISCORD_TARGET_ID="$(prompt_value "ID numérique de l'utilisateur Discord")"
-  fi
-  if [[ ! "$DISCORD_TARGET_ID" =~ ^[0-9]+$ ]]; then
-    warn "L'ID Discord doit contenir uniquement des chiffres."
-  fi
-done
 
+if [[ "$DISCORD_ENABLED" == "true" ]]; then
+  echo ""
+  info "Configuration Discord"
+  while [[ -z "$DISCORD_BOT_TOKEN" ]]; do
+    DISCORD_BOT_TOKEN="$(prompt_secret "Token du bot Discord (saisie masquée)")"
+    if [[ -z "$DISCORD_BOT_TOKEN" ]]; then
+      warn "Le token du bot Discord est obligatoire."
+    fi
+  done
+
+  DISCORD_TARGET_TYPE=""
+  while [[ "$DISCORD_TARGET_TYPE" != "channel" && "$DISCORD_TARGET_TYPE" != "user" ]]; do
+    DISCORD_TARGET_TYPE="$(prompt_value "Destination des alertes Discord (channel ou user)" "channel")"
+    DISCORD_TARGET_TYPE="${DISCORD_TARGET_TYPE,,}"
+    if [[ "$DISCORD_TARGET_TYPE" != "channel" && "$DISCORD_TARGET_TYPE" != "user" ]]; then
+      warn "Veuillez saisir 'channel' (salon) ou 'user' (message privé)."
+    fi
+  done
+
+  while [[ ! "$DISCORD_TARGET_ID" =~ ^[0-9]+$ ]]; do
+    if [[ "$DISCORD_TARGET_TYPE" == "channel" ]]; then
+      DISCORD_TARGET_ID="$(prompt_value "ID numérique du salon Discord")"
+    else
+      DISCORD_TARGET_ID="$(prompt_value "ID numérique de l'utilisateur Discord")"
+    fi
+    if [[ ! "$DISCORD_TARGET_ID" =~ ^[0-9]+$ ]]; then
+      warn "L'ID Discord doit contenir uniquement des chiffres."
+    fi
+  done
+fi
+
+TWILIO_ACCOUNT_SID=""
+TWILIO_AUTH_TOKEN=""
+TWILIO_WHATSAPP_FROM=""
+WHATSAPP_RECIPIENTS=""
+TWILIO_CONTENT_SID=""
+TWILIO_WEBHOOK_PORT="8080"
+NGROK_AUTHTOKEN=""
+NGROK_DOMAIN=""
+NGROK_ENABLED="false"
+
+if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+  echo ""
+  info "Configuration WhatsApp (Twilio + ngrok)"
+  while [[ -z "$TWILIO_ACCOUNT_SID" ]]; do
+    TWILIO_ACCOUNT_SID="$(prompt_value "Twilio Account SID (ex. AC...)")"
+    if [[ -z "$TWILIO_ACCOUNT_SID" ]]; then
+      warn "TWILIO_ACCOUNT_SID est obligatoire."
+    fi
+  done
+
+  while [[ -z "$TWILIO_AUTH_TOKEN" ]]; do
+    TWILIO_AUTH_TOKEN="$(prompt_secret "Twilio Auth Token (saisie masquée)")"
+    if [[ -z "$TWILIO_AUTH_TOKEN" ]]; then
+      warn "TWILIO_AUTH_TOKEN est obligatoire."
+    fi
+  done
+
+  while [[ -z "$TWILIO_WHATSAPP_FROM" ]]; do
+    TWILIO_WHATSAPP_FROM="$(prompt_value "Numéro expéditeur Twilio WhatsApp" "whatsapp:+14155238886")"
+  done
+
+  while [[ -z "$WHATSAPP_RECIPIENTS" ]]; do
+    WHATSAPP_RECIPIENTS="$(prompt_value "Destinataire(s) WhatsApp E.164 (séparés par des virgules, ex. +33612345678)")"
+    if [[ -z "$WHATSAPP_RECIPIENTS" ]]; then
+      warn "Au moins un numéro destinataire est obligatoire."
+    fi
+  done
+
+  TWILIO_CONTENT_SID="$(prompt_value "Twilio Content SID pour alertes hors fenêtre 24h (optionnel)" "")"
+  TWILIO_WEBHOOK_PORT="$(prompt_value "Port local du serveur webhook Twilio" "8080")"
+  if [[ ! "$TWILIO_WEBHOOK_PORT" =~ ^[0-9]+$ ]]; then
+    warn "Port invalide, utilisation de 8080."
+    TWILIO_WEBHOOK_PORT="8080"
+  fi
+
+  NGROK_ENABLED="true"
+  install_ngrok || true
+  while [[ -z "$NGROK_AUTHTOKEN" ]]; do
+    NGROK_AUTHTOKEN="$(prompt_secret "Token d'authentification ngrok (authtoken, saisie masquée)")"
+    if [[ -z "$NGROK_AUTHTOKEN" ]]; then
+      warn "Le token ngrok est obligatoire pour exposer le webhook Twilio."
+    fi
+  done
+  NGROK_DOMAIN="$(prompt_value "Domaine statique ngrok (optionnel, ex. mon-pi.ngrok-free.app)" "")"
+fi
+
+echo ""
 PROTEXIOM_HOST="$(prompt_value "IP fixe de la centrale Protexiom (vide = auto-découverte DHCP)" "")"
 POLL_INTERVAL="$(prompt_value "Intervalle de scrutation en secondes" "5")"
 if [[ ! "$POLL_INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
@@ -202,9 +331,28 @@ info "Écriture de la configuration dans ${ENV_FILE}..."
 $SUDO mkdir -p "$ENV_DIR"
 $SUDO tee "$ENV_FILE" >/dev/null <<EOF
 # Généré par scripts/install.sh
+DISCORD_ENABLED=${DISCORD_ENABLED}
 DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
 DISCORD_TARGET_TYPE=${DISCORD_TARGET_TYPE}
 DISCORD_TARGET_ID=${DISCORD_TARGET_ID}
+
+WHATSAPP_ENABLED=${WHATSAPP_ENABLED}
+TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID}
+TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}
+TWILIO_WHATSAPP_FROM=${TWILIO_WHATSAPP_FROM}
+WHATSAPP_RECIPIENTS=${WHATSAPP_RECIPIENTS}
+TWILIO_CONTENT_SID=${TWILIO_CONTENT_SID}
+TWILIO_VALIDATE_SIGNATURE=true
+TWILIO_WEBHOOK_HOST=127.0.0.1
+TWILIO_WEBHOOK_PORT=${TWILIO_WEBHOOK_PORT}
+TWILIO_WEBHOOK_PATH=/webhooks/twilio/whatsapp
+
+NGROK_ENABLED=${NGROK_ENABLED}
+NGROK_API_URL=http://127.0.0.1:4040
+NGROK_DOMAIN=${NGROK_DOMAIN}
+NGROK_CHECK_INTERVAL=15
+WHATSAPP_WEBHOOK_PUBLIC_URL=
+WHATSAPP_WEBHOOK_STATE_FILE=/var/lib/protexcord/ngrok_state.json
 
 PROTEXIOM_HOST=${PROTEXIOM_HOST}
 PROTEXIOM_PORT=80
@@ -224,19 +372,59 @@ LOG_LEVEL=INFO
 EOF
 $SUDO chown root:"$SERVICE_USER" "$ENV_FILE"
 $SUDO chmod 640 "$ENV_FILE"
+
+if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+  info "Écriture de la configuration ngrok dans ${NGROK_CONF}..."
+  {
+    printf 'version: "2"\n'
+    printf 'authtoken: %s\n' "$NGROK_AUTHTOKEN"
+    printf 'web_addr: 127.0.0.1:4040\n'
+    printf 'tunnels:\n'
+    printf '  protexcord-whatsapp:\n'
+    printf '    proto: http\n'
+    printf '    addr: 127.0.0.1:%s\n' "$TWILIO_WEBHOOK_PORT"
+    if [[ -n "$NGROK_DOMAIN" ]]; then
+      printf '    domain: %s\n' "$NGROK_DOMAIN"
+    fi
+  } | $SUDO tee "$NGROK_CONF" >/dev/null
+  $SUDO chown root:"$SERVICE_USER" "$NGROK_CONF"
+  $SUDO chmod 640 "$NGROK_CONF"
+fi
+
 $SUDO chown -R root:root "$INSTALL_DIR"
 
 info "Validation de la configuration..."
 $SUDO "${INSTALL_DIR}/.venv/bin/protexcord" --env-file "$ENV_FILE" --check
 
+if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+  info "Installation du service systemd ngrok (${NGROK_SERVICE_NAME})..."
+  $SUDO install -m 644 "${INSTALL_DIR}/systemd/${NGROK_SERVICE_NAME}.service" "/etc/systemd/system/${NGROK_SERVICE_NAME}.service"
+fi
+
 info "Installation du service systemd (${SERVICE_NAME})..."
-$SUDO install -m 644 "${INSTALL_DIR}/systemd/protexcord.service" "/etc/systemd/system/${SERVICE_NAME}.service"
+$SUDO install -m 644 "${INSTALL_DIR}/systemd/${SERVICE_NAME}.service" "/etc/systemd/system/${SERVICE_NAME}.service"
 $SUDO systemctl daemon-reload
+if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+  $SUDO systemctl enable "$NGROK_SERVICE_NAME" >/dev/null
+fi
 $SUDO systemctl enable "$SERVICE_NAME" >/dev/null
 
 echo ""
 START_NOW="$(prompt_value "Démarrer Protexcord maintenant ? (o/n)" "o")"
-if [[ "${START_NOW,,}" == "o" || "${START_NOW,,}" == "oui" || "${START_NOW,,}" == "y" || "${START_NOW,,}" == "yes" ]]; then
+if is_yes "$START_NOW"; then
+  if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+    info "Démarrage du tunnel ngrok (${NGROK_SERVICE_NAME})..."
+    $SUDO systemctl restart "$NGROK_SERVICE_NAME" || \
+      warn "Impossible de démarrer ${NGROK_SERVICE_NAME} maintenant."
+    sleep 2
+    info "Récupération et envoi de l'URL webhook Twilio au destinataire WhatsApp..."
+    if ! $SUDO -u "$SERVICE_USER" "${INSTALL_DIR}/.venv/bin/protexcord" \
+      --env-file "$ENV_FILE" --notify-webhook --webhook-timeout 25; then
+      warn "L'envoi automatique de l'URL webhook n'a pas abouti (pensez à rejoindre le sandbox Twilio ou configurer TWILIO_CONTENT_SID)."
+      warn "Vous pourrez relancer : sudo -u ${SERVICE_USER} ${INSTALL_DIR}/.venv/bin/protexcord --env-file ${ENV_FILE} --notify-webhook"
+    fi
+  fi
+
   $SUDO systemctl restart "$SERVICE_NAME"
   sleep 2
   $SUDO systemctl --no-pager --lines=10 status "$SERVICE_NAME" || true
@@ -245,12 +433,19 @@ if [[ "${START_NOW,,}" == "o" || "${START_NOW,,}" == "oui" || "${START_NOW,,}" =
 else
   echo ""
   info "Installation terminée ! Pour lancer Protexcord :"
+  if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+    echo "  sudo systemctl start ${NGROK_SERVICE_NAME}"
+  fi
   echo "  sudo systemctl start ${SERVICE_NAME}"
 fi
 
 echo ""
 info "Commandes utiles :"
 echo "  Logs en direct  : sudo journalctl -u ${SERVICE_NAME} -f"
+if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
+  echo "  Logs ngrok      : sudo journalctl -u ${NGROK_SERVICE_NAME} -f"
+  echo "  Envoyer webhook : sudo -u ${SERVICE_USER} ${INSTALL_DIR}/.venv/bin/protexcord --env-file ${ENV_FILE} --notify-webhook"
+fi
 echo "  Diagnostic IP   : sudo ${INSTALL_DIR}/.venv/bin/protexcord --probe"
 echo "  Configuration   : sudo nano ${ENV_FILE}"
 echo "  Redémarrage     : sudo systemctl restart ${SERVICE_NAME}"
