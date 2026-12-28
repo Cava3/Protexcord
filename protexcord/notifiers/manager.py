@@ -7,7 +7,13 @@ import logging
 from collections.abc import Sequence
 
 from protexcord.config import Config
-from protexcord.notifiers.base import Notifier, SnapshotProvider, WebhookUrlProvider
+from protexcord.notifications import NotificationPreferences
+from protexcord.notifiers.base import (
+    CommandActionCallback,
+    Notifier,
+    SnapshotProvider,
+    WebhookUrlProvider,
+)
 from protexcord.notifiers.discord import DiscordNotifier
 from protexcord.notifiers.whatsapp import TwilioWhatsAppNotifier
 from protexcord.state import AlarmEvent, AlarmStatus
@@ -76,6 +82,8 @@ def build_notifiers(
     config: Config,
     get_snapshot: SnapshotProvider,
     get_webhook_url: WebhookUrlProvider | None = None,
+    notif_prefs: NotificationPreferences | None = None,
+    action_handler: CommandActionCallback | None = None,
 ) -> MultiNotifier:
     """Instancie les canaux activés dans la configuration."""
     notifiers: list[Notifier] = []
@@ -85,6 +93,8 @@ def build_notifiers(
                 config=config,
                 get_snapshot=get_snapshot,
                 get_webhook_url=get_webhook_url,
+                notif_prefs=notif_prefs,
+                action_handler=action_handler,
             )
         )
     if config.whatsapp_enabled:
@@ -93,6 +103,8 @@ def build_notifiers(
                 config=config,
                 get_snapshot=get_snapshot,
                 get_webhook_url=get_webhook_url,
+                notif_prefs=notif_prefs,
+                action_handler=action_handler,
             )
         )
     return MultiNotifier(notifiers)

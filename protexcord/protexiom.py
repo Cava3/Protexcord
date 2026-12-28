@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import html as html_lib
 import logging
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 
 import aiohttp
 
 from protexcord.config import Config
-from protexcord.state import AlarmStatus
+from protexcord.state import AlarmStatus, ElementStatus
 
 logger = logging.getLogger(__name__)
 
@@ -21,15 +26,47 @@ _ZONE_OFF_VALUES = {"off", "0", "false", "inactive", "disarmed"}
 _FAULT_OK_VALUES = {"ok", "0", "none", "false"}
 _FAULT_NOK_VALUES = {"nok", "ko", "1", "true", "fault", "alarm", "err", "error"}
 
-# Regex tolérante pour repérer une coordonnée de carte (ex: A1..F5) dans login.htm
-_CARD_COORD_RE = re.compile(
-    r"(?:code|cl[eé]|key|carte|authentification)[^A-F0-9]{0,25}\b([A-F][1-5])\b",
+# Regex tolérantes pour repérer une coordonnée de carte (A1..F5) dans login.htm
+_CARD_COORD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:code|cl[eé]|key|carte|authentification)[^A-F0-9]{0,30}\b([A-F][1-5])\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'id=["\']?key_txt["\']?[^>]*>[^A-F0-9]{0,30}\b([A-F][1-5])\b',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"<(?:b|strong|span|label)[^>]*>\s*([A-F][1-5])\s*</(?:b|strong|span|label)>",
+        re.IGNORECASE,
+    ),
+)
+
+_LOGIN_ERROR_RE = re.compile(
+    r"(?:erreur|incorrect|invalide|refus[eé]|mauvais\s+code|authentification\s+impossible|"
+    r"session\s+en\s+cours|trop\s+de\s+sessions)",
     re.IGNORECASE,
 )
+_LOGIN_FORM_KEY_RE = re.compile(r'<input[^>]+name=["\']key["\']', re.IGNORECASE)
+_BUTTON_NAME_RE = re.compile(r'name=["\'](btn_zone_(?:on|off)_[A-C]+)["\']', re.IGNORECASE)
+
+# Extraction des tableaux JS de u_plistelmt.htm / u_listelmt.htm
+_JS_ELEMENT_FIELD_RE = re.compile(
+    r"(?:var\s+)?(elt_name|elt_pile|elt_onde|elt_porte|elt_maison)"
+    r"\s*(?:\[\s*(\d+)\s*\]\s*=\s*|\s*=\s*new\s+Array\s*\()(.*?)(?:;|\))",
+    re.IGNORECASE | re.DOTALL,
+)
+_JS_QUOTED_STRING_RE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+_LOGIN_PATHS: tuple[str, ...] = ("/fr/login.htm", "/login.htm")
+_LOGOUT_PATHS: tuple[str, ...] = ("/fr/logout.htm", "/logout.htm")
+_ELEMENTS_PATHS: tuple[str, ...] = ("/fr/u_plistelmt.htm", "/fr/u_listelmt.htm")
+_PILOTAGE_PATHS: tuple[str, ...] = ("/fr/u_pilotage.htm", "/fr/mu_pilotage.htm")
 
 
 class ProtexiomError(RuntimeError):
-    """Erreur de communication ou de parsing avec la centrale."""
+    """Erreur de communication, d'authentification ou de parsing avec la centrale."""
 
 
 def discover_host_from_leases(leases_file: Path) -> str | None:
@@ -78,7 +115,7 @@ def parse_status_xml(payload: bytes | str, host: str = "") -> AlarmStatus:
         raise ProtexiomError("Réponse status.xml vide.")
 
     # Nettoie une éventuelle déclaration encoding incompatible après décodage en str
-    cleaned = re.sub(r'<\?xml[^>]*\?>', "", text, count=1).strip()
+    cleaned = re.sub(r"<\?xml[^>]*\?>", "", text, count=1).strip()
     try:
         root = ET.fromstring(cleaned)
     except ET.ParseError as exc:
@@ -123,18 +160,202 @@ def parse_status_xml(payload: bytes | str, host: str = "") -> AlarmStatus:
 
 def extract_card_coordinate(login_html: str) -> str | None:
     """Extrait la coordonnée demandée (ex: 'B3') depuis /fr/login.htm."""
-    match = _CARD_COORD_RE.search(login_html)
-    if match:
-        return match.group(1).upper()
+    for pattern in _CARD_COORD_PATTERNS:
+        match = pattern.search(login_html)
+        if match:
+            return match.group(1).upper()
     return None
 
 
+def _is_login_failed(response_html: str) -> bool:
+    """Détecte un échec probable de connexion après POST /fr/login.htm."""
+    if _LOGIN_ERROR_RE.search(response_html):
+        return True
+    # Si la page retournée affiche toujours le formulaire avec un champ 'key',
+    # la session n'a pas été ouverte.
+    if _LOGIN_FORM_KEY_RE.search(response_html) and "logout" not in response_html.lower():
+        return True
+    return False
+
+
+def _clean_text(raw: str) -> str:
+    unescaped = html_lib.unescape(_TAG_STRIP_RE.sub(" ", raw))
+    return re.sub(r"\s+", " ", unescaped).strip()
+
+
+def _parse_elements_js(html: str) -> list[ElementStatus]:
+    """Parse les tableaux JS `elt_name` / `elt_pile` / `elt_onde` / `elt_porte` / `elt_maison`."""
+    indexed: dict[int, dict[str, str]] = {}
+    for match in _JS_ELEMENT_FIELD_RE.finditer(html):
+        field_name = match.group(1).lower()
+        index_str = match.group(2)
+        rhs = match.group(3)
+        values = [_clean_text(m.group(2)) for m in _JS_QUOTED_STRING_RE.finditer(rhs)]
+        if not values:
+            continue
+        if index_str is not None:
+            idx = int(index_str)
+            indexed.setdefault(idx, {})[field_name] = values[0]
+        else:
+            for idx, val in enumerate(values):
+                indexed.setdefault(idx, {})[field_name] = val
+
+    elements: list[ElementStatus] = []
+    for idx in sorted(indexed):
+        entry = indexed[idx]
+        name = entry.get("elt_name", "").strip()
+        if not name:
+            continue
+        pile = entry.get("elt_pile", "").lower()
+        onde = entry.get("elt_onde", "").lower()
+        porte = entry.get("elt_porte", "").lower()
+        maison = entry.get("elt_maison", "").lower()
+        elements.append(
+            ElementStatus(
+                name=name,
+                battery_low=("battnok" in pile or "ko" in pile or "faible" in pile),
+                radio_fault=("comnok" in onde or "ondenok" in onde or "ko" in onde),
+                door_open=("doornok" in porte or "portenok" in porte or "ouvert" in porte),
+                tamper_or_alarm=(
+                    "housenok" in maison or "maisonnok" in maison or "alarme" in maison
+                ),
+            )
+        )
+    return elements
+
+
+class _ElementTableParser(HTMLParser):
+    """Fallback HTMLParser pour extraire les capteurs depuis des lignes <tr>."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_row = False
+        self._in_cell = False
+        self._current_cell_text: list[str] = []
+        self._current_cell_classes: list[str] = []
+        self._current_row_cells: list[str] = []
+        self._current_row_classes: list[str] = []
+        self.rows: list[tuple[list[str], str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        tag_l = tag.lower()
+        if tag_l == "tr":
+            self._in_row = True
+            self._current_row_cells = []
+            self._current_row_classes = [attr_map.get("class", "")]
+        elif self._in_row and tag_l in {"td", "th"}:
+            self._in_cell = True
+            self._current_cell_text = []
+            self._current_cell_classes = [attr_map.get("class", "")]
+        elif self._in_row:
+            cls = attr_map.get("class", "")
+            if cls:
+                self._current_row_classes.append(cls)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._current_cell_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l in {"td", "th"} and self._in_cell:
+            text = _clean_text(" ".join(self._current_cell_text))
+            self._current_row_cells.append(text)
+            self._current_row_classes.extend(self._current_cell_classes)
+            self._in_cell = False
+        elif tag_l == "tr" and self._in_row:
+            if any(self._current_row_cells):
+                self.rows.append(
+                    (self._current_row_cells, " ".join(self._current_row_classes).lower())
+                )
+            self._in_row = False
+
+
+def _parse_elements_table(html: str) -> list[ElementStatus]:
+    parser = _ElementTableParser()
+    parser.feed(html)
+    elements: list[ElementStatus] = []
+    status_tokens = (
+        "itembatt",
+        "itemcom",
+        "itemdoor",
+        "itemhouse",
+        "battnok",
+        "comnok",
+        "doornok",
+        "housenok",
+    )
+    for cells, classes in parser.rows:
+        has_status_marker = any(token in classes for token in status_tokens)
+        row_text = " ".join(cells).lower()
+        if not has_status_marker and not any(
+            kw in row_text for kw in ("pile faible", "autoprotection", "ouvert")
+        ):
+            continue
+        name = next((c for c in cells if c), "")
+        if not name or len(name) > 80:
+            continue
+        elements.append(
+            ElementStatus(
+                name=name,
+                battery_low=("battnok" in classes or "pile faible" in row_text),
+                radio_fault=("comnok" in classes or "défaut radio" in row_text),
+                door_open=("doornok" in classes or "ouvert" in row_text),
+                tamper_or_alarm=("housenok" in classes or "autoprotection" in row_text),
+            )
+        )
+    return elements
+
+
+def parse_elements_html(html: str) -> list[ElementStatus]:
+    """Parse la liste des capteurs retournée par u_plistelmt.htm / u_listelmt.htm."""
+    js_elements = _parse_elements_js(html)
+    if js_elements:
+        return js_elements
+    return _parse_elements_table(html)
+
+
+def _normalize_zones(zones: Sequence[str]) -> tuple[str, ...]:
+    cleaned: list[str] = []
+    for raw in zones:
+        letter = raw.strip().upper()
+        if letter not in {"A", "B", "C"}:
+            raise ProtexiomError(f"Zone invalide : {raw!r} (attendu : A, B ou C).")
+        if letter not in cleaned:
+            cleaned.append(letter)
+    if not cleaned:
+        raise ProtexiomError("Aucune zone spécifiée.")
+    return tuple(sorted(cleaned))
+
+
+def _resolve_zone_buttons(zones: tuple[str, ...], *, arm: bool, page_html: str) -> list[str]:
+    """Détermine le ou les noms de boutons HTML à soumettre sur u_pilotage.htm."""
+    action = "on" if arm else "off"
+    combined = f"btn_zone_{action}_{''.join(zones)}"
+    available = {m.group(1).lower() for m in _BUTTON_NAME_RE.finditer(page_html)}
+    if not available:
+        # Firmware non encore sondé : envoie le bouton combiné standard (ex. btn_zone_on_ABC)
+        return [combined]
+    if combined.lower() in available:
+        return [combined]
+    individual = [
+        f"btn_zone_{action}_{z}"
+        for z in zones
+        if f"btn_zone_{action}_{z}".lower() in available
+    ]
+    if individual:
+        return individual
+    return [combined]
+
+
 class ProtexiomClient:
-    """Client HTTP asynchrone pour interroger la centrale Somfy Protexiom."""
+    """Client HTTP asynchrone pour interroger et piloter la centrale Somfy Protexiom."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self._session: aiohttp.ClientSession | None = None
+        self._auth_lock = asyncio.Lock()
 
     async def __aenter__(self) -> ProtexiomClient:
         await self.start()
@@ -191,7 +412,14 @@ class ProtexiomClient:
         session = self._require_session()
         host = self.resolve_host()
         base = self.config.base_url(host)
-        endpoints = ["/status.xml", "/fr/login.htm", "/login.htm"]
+        endpoints = [
+            "/status.xml",
+            "/fr/login.htm",
+            "/login.htm",
+            "/fr/u_plistelmt.htm",
+            "/fr/u_listelmt.htm",
+            "/fr/u_pilotage.htm",
+        ]
         results: dict[str, object] = {"host": host, "base_url": base, "endpoints": {}}
         ep_map: dict[str, object] = {}
 
@@ -216,37 +444,59 @@ class ProtexiomClient:
         results["endpoints"] = ep_map
         return results
 
-    async def login_and_fetch_elements(self) -> str | None:
-        """Tente une session authentifiée pour récupérer /fr/u_listelmt.htm.
+    async def _first_ok_get(
+        self,
+        session: aiohttp.ClientSession,
+        base: str,
+        paths: tuple[str, ...],
+    ) -> tuple[str, str]:
+        """Essaie plusieurs chemins et retourne (path, body_text) pour le premier HTTP 200."""
+        last_error: str = ""
+        for path in paths:
+            url = f"{base}{path}"
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    return path, decode_protexiom_bytes(await resp.read())
+                last_error = f"HTTP {resp.status} sur {path}"
+        raise ProtexiomError(f"Endpoint introuvable ({', '.join(paths)}) : {last_error}")
 
-        Ferme systématiquement la session ensuite pour ne pas bloquer l'interface web
-        de la centrale (sessions concurrentes très limitées sur Protexiom).
+    @asynccontextmanager
+    async def _authenticated_session(
+        self,
+    ) -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
+        """Ouvre une session authentifiée via la carte matricielle et la ferme toujours.
+
+        Les centrales Somfy Protexiom limitent fortement les sessions concurrentes :
+        un verrou asyncio sérialise donc tous les accès authentifiés.
         """
         if not self.config.has_auth:
-            return None
+            raise ProtexiomError(
+                "Authentification Protexiom non configurée (mot de passe et carte requis)."
+            )
 
-        session = self._require_session()
         host = self.resolve_host()
         base = self.config.base_url(host)
         cookie_jar = aiohttp.CookieJar(unsafe=True)
         timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
 
-        async with aiohttp.ClientSession(timeout=timeout, cookie_jar=cookie_jar) as auth_session:
+        async with (
+            self._auth_lock,
+            aiohttp.ClientSession(timeout=timeout, cookie_jar=cookie_jar) as auth_session,
+        ):
             try:
-                async with auth_session.get(f"{base}/fr/login.htm") as resp:
-                    if resp.status != 200:
-                        logger.warning("login.htm HTTP %s", resp.status)
-                        return None
-                    login_html = decode_protexiom_bytes(await resp.read())
-
+                login_path, login_html = await self._first_ok_get(
+                    auth_session, base, _LOGIN_PATHS
+                )
                 coord = extract_card_coordinate(login_html)
                 if not coord:
-                    logger.warning("Coordonnée de carte introuvable dans /fr/login.htm")
-                    return None
+                    raise ProtexiomError(
+                        f"Coordonnée de carte introuvable dans {login_path}."
+                    )
                 card_code = self.config.protexiom_card.get(coord)
                 if not card_code:
-                    logger.warning("Code absent de la carte pour la coordonnée %s", coord)
-                    return None
+                    raise ProtexiomError(
+                        f"Code manquant dans la carte d'accès pour la coordonnée {coord}."
+                    )
 
                 form_data = {
                     "login": "u",
@@ -254,23 +504,75 @@ class ProtexiomClient:
                     "key": card_code,
                     "btn_login": "OK",
                 }
-                async with auth_session.post(f"{base}/fr/login.htm", data=form_data) as resp:
+                async with auth_session.post(f"{base}{login_path}", data=form_data) as resp:
                     if resp.status != 200:
-                        logger.warning("Échec POST login.htm : HTTP %s", resp.status)
-                        return None
+                        raise ProtexiomError(
+                            f"Échec de connexion ({login_path}) : HTTP {resp.status}."
+                        )
+                    post_html = decode_protexiom_bytes(await resp.read())
 
-                async with auth_session.get(f"{base}/fr/u_listelmt.htm") as resp:
-                    if resp.status != 200:
-                        logger.warning("u_listelmt.htm HTTP %s", resp.status)
-                        return None
-                    return decode_protexiom_bytes(await resp.read())
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Erreur session authentifiée Protexiom : %s", exc)
-                return None
+                if _is_login_failed(post_html):
+                    raise ProtexiomError(
+                        "Authentification refusée par la centrale "
+                        "(vérifiez le mot de passe et la carte d'accès)."
+                    )
+
+                yield auth_session, base
+            except aiohttp.ClientError as exc:
+                raise ProtexiomError(f"Erreur réseau pendant la session Protexiom : {exc}") from exc
+            except TimeoutError as exc:
+                raise ProtexiomError("Délai dépassé pendant la session Protexiom.") from exc
             finally:
-                try:
-                    await auth_session.get(f"{base}/fr/logout.htm")
-                except Exception:  # noqa: BLE001
-                    pass
-        # session unused here but kept for consistency if needed later
-        _ = session
+                for logout_path in _LOGOUT_PATHS:
+                    try:
+                        async with auth_session.get(f"{base}{logout_path}") as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:  # noqa: BLE001
+                        continue
+
+    async def login_and_fetch_elements(self) -> str | None:
+        """Récupère le HTML brut de la liste des capteurs via session authentifiée."""
+        try:
+            async with self._authenticated_session() as (auth_session, base):
+                _, html_body = await self._first_ok_get(auth_session, base, _ELEMENTS_PATHS)
+                return html_body
+        except ProtexiomError as exc:
+            logger.warning("Échec récupération des éléments Protexiom : %s", exc)
+            return None
+
+    async def fetch_elements(self) -> list[ElementStatus]:
+        """Récupère et parse la liste détaillée des capteurs (piles, radio, ouvertures)."""
+        async with self._authenticated_session() as (auth_session, base):
+            _, html_body = await self._first_ok_get(auth_session, base, _ELEMENTS_PATHS)
+        return parse_elements_html(html_body)
+
+    async def set_zones(self, zones: Sequence[str], *, arm: bool) -> tuple[str, ...]:
+        """Arme ou désarme les zones indiquées via u_pilotage.htm."""
+        normalized = _normalize_zones(zones)
+        async with self._authenticated_session() as (auth_session, base):
+            pilotage_path, page_html = await self._first_ok_get(
+                auth_session, base, _PILOTAGE_PATHS
+            )
+            buttons = _resolve_zone_buttons(normalized, arm=arm, page_html=page_html)
+            for button in buttons:
+                payload = {"hidden": "hidden", button: "1"}
+                async with auth_session.post(f"{base}{pilotage_path}", data=payload) as resp:
+                    if resp.status != 200:
+                        raise ProtexiomError(
+                            f"Échec commande {button} sur {pilotage_path} : HTTP {resp.status}."
+                        )
+                    body = decode_protexiom_bytes(await resp.read())
+                if _is_login_failed(body):
+                    raise ProtexiomError(
+                        "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
+                    )
+        return normalized
+
+    async def arm_zones(self, zones: Sequence[str] = ("A", "B", "C")) -> tuple[str, ...]:
+        """Arme les zones demandées (par défaut : A, B et C)."""
+        return await self.set_zones(zones, arm=True)
+
+    async def disarm_zones(self, zones: Sequence[str] = ("A", "B", "C")) -> tuple[str, ...]:
+        """Désarme les zones demandées (par défaut : A, B et C)."""
+        return await self.set_zones(zones, arm=False)

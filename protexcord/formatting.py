@@ -28,6 +28,20 @@ def truncate_message(text: str, limit: int = 1500) -> str:
     return f"{text[: limit - 1].rstrip()}…"
 
 
+def active_sensor_sections(status: AlarmStatus) -> list[tuple[str, str]]:
+    """Retourne les sections détaillées de capteurs en anomalie (si disponibles)."""
+    sections: list[tuple[str, str]] = []
+    if status.alarm_elements:
+        sections.append(("🚨 Alarme / Autoprotection", ", ".join(status.alarm_elements)))
+    if status.open_elements:
+        sections.append(("🚪 Capteurs ouverts / déclenchés", ", ".join(status.open_elements)))
+    if status.low_battery_elements:
+        sections.append(("🔋 Batteries faibles", ", ".join(status.low_battery_elements)))
+    if status.radio_fault_elements:
+        sections.append(("📡 Défauts radio", ", ".join(status.radio_fault_elements)))
+    return sections
+
+
 def format_event_text(event: AlarmEvent, *, limit: int = 1500) -> str:
     """Formate un événement d'alarme en texte compatible WhatsApp."""
     emoji = SEVERITY_EMOJI.get(event.severity, "ℹ️")
@@ -78,6 +92,12 @@ def format_status_text(
         for key, faulty in sorted(status.faults.items()):
             label = FAULT_META[key][0] if key in FAULT_META else key
             lines.append(f"{'🔴' if faulty else '🟢'} {label} : {'DÉFAUT' if faulty else 'OK'}")
+
+    sensor_sections = active_sensor_sections(status)
+    if sensor_sections:
+        lines.append("\n*Capteurs signalés*")
+        for section_label, names in sensor_sections:
+            lines.append(f"{section_label} : {names}")
 
     meta_lines: list[str] = []
     if status.host:

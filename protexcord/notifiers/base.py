@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
+from protexcord.commands import CommandContext, CommandResult
 from protexcord.state import AlarmEvent, AlarmStatus
 
 SnapshotProvider = Callable[[], tuple[AlarmStatus | None, bool, str | None]]
 WebhookUrlProvider = Callable[[], str | None]
+CommandActionCallback = Callable[[CommandResult, CommandContext], Awaitable[str]]
 
 
 class Notifier(Protocol):

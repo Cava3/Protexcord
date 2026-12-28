@@ -6,6 +6,7 @@ REPO_BRANCH="${PROTEXCORD_BRANCH:-main}"
 INSTALL_DIR="/opt/protexcord"
 ENV_DIR="/etc/protexcord"
 ENV_FILE="${ENV_DIR}/protexcord.env"
+CARD_FILE="${ENV_DIR}/protexiom_card.json"
 NGROK_CONF="${ENV_DIR}/ngrok.yml"
 SERVICE_NAME="protexcord"
 NGROK_SERVICE_NAME="protexcord-ngrok"
@@ -68,6 +69,132 @@ prompt_secret() {
 is_yes() {
   local val="${1,,}"
   [[ "$val" == "o" || "$val" == "oui" || "$val" == "y" || "$val" == "yes" ]]
+}
+
+collect_protexiom_card() {
+  local dest_file="$1"
+  local tmp_card
+  tmp_card="$(mktemp /tmp/protexiom_card.XXXXXX.json)"
+  chmod 600 "$tmp_card"
+
+  echo ""
+  info "Carte d'accès Somfy Protexiom (obligatoire — 30 codes à 4 chiffres, A1 à F5)"
+  echo "Modes de saisie disponibles :"
+  echo "  1) Saisie guidée ligne par ligne (A à F, 5 codes de 4 chiffres séparés par des espaces)"
+  echo "  2) Importer un fichier JSON existant"
+  echo "  3) Coller directement l'objet JSON"
+
+  local card_mode=""
+  while [[ "$card_mode" != "1" && "$card_mode" != "2" && "$card_mode" != "3" ]]; do
+    card_mode="$(prompt_value "Mode de saisie de la carte (1/2/3)" "1")"
+  done
+
+  if [[ "$card_mode" == "1" ]]; then
+    local rows=("A" "B" "C" "D" "E" "F")
+    local lines_data=""
+    for row in "${rows[@]}"; do
+      while true; do
+        local row_input=""
+        row_input="$(prompt_value "Ligne ${row} (${row}1 ${row}2 ${row}3 ${row}4 ${row}5)")"
+        local normalized="${row_input//,/ }"
+        # shellcheck disable=SC2206
+        local codes=($normalized)
+        if [[ "${#codes[@]}" -ne 5 ]]; then
+          warn "Veuillez saisir exactement 5 codes séparés par des espaces pour la ligne ${row}."
+          continue
+        fi
+        local valid=true
+        for code in "${codes[@]}"; do
+          if [[ ! "$code" =~ ^[0-9]{4}$ ]]; then
+            warn "Code invalide '${code}' : chaque code doit contenir exactement 4 chiffres."
+            valid=false
+            break
+          fi
+        done
+        if [[ "$valid" == "true" ]]; then
+          lines_data+="${row}:${codes[*]}"$'\n'
+          break
+        fi
+      done
+    done
+
+    LINES_DATA="$lines_data" "${INSTALL_DIR}/.venv/bin/python" - "$tmp_card" <<'PYEOF'
+import json
+import os
+import sys
+
+out_path = sys.argv[1]
+card = {}
+for raw_line in os.environ["LINES_DATA"].strip().splitlines():
+    row, codes_str = raw_line.split(":", 1)
+    for idx, code in enumerate(codes_str.split(), start=1):
+        card[f"{row}{idx}"] = code
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(card, fh, indent=2)
+    fh.write("\n")
+PYEOF
+  elif [[ "$card_mode" == "2" ]]; then
+    while true; do
+      local src_path=""
+      src_path="$(prompt_value "Chemin du fichier JSON de la carte")"
+      if [[ ! -f "$src_path" ]]; then
+        warn "Fichier introuvable : ${src_path}"
+        continue
+      fi
+      if "${INSTALL_DIR}/.venv/bin/python" - "$src_path" "$tmp_card" <<'PYEOF'
+import json
+import sys
+from protexcord.config import ConfigError, parse_card_json, validate_card
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+try:
+    with open(src_path, encoding="utf-8") as fh:
+        card = parse_card_json(fh.read())
+    validate_card(card)
+except (OSError, ConfigError) as exc:
+    print(f"Carte invalide : {exc}", file=sys.stderr)
+    raise SystemExit(1)
+with open(dst_path, "w", encoding="utf-8") as fh:
+    json.dump(card, fh, indent=2)
+    fh.write("\n")
+PYEOF
+      then
+        break
+      fi
+      warn "Veuillez fournir un fichier JSON valide contenant les 30 codes A1 à F5."
+    done
+  else
+    while true; do
+      local raw_json=""
+      raw_json="$(prompt_value 'Collez la carte JSON (ex. {"A1":"1234",...,"F5":"5678"})')"
+      if RAW_JSON="$raw_json" "${INSTALL_DIR}/.venv/bin/python" - "$tmp_card" <<'PYEOF'
+import json
+import os
+import sys
+from protexcord.config import ConfigError, parse_card_json, validate_card
+
+dst_path = sys.argv[1]
+try:
+    card = parse_card_json(os.environ["RAW_JSON"])
+    validate_card(card)
+except ConfigError as exc:
+    print(f"Carte invalide : {exc}", file=sys.stderr)
+    raise SystemExit(1)
+with open(dst_path, "w", encoding="utf-8") as fh:
+    json.dump(card, fh, indent=2)
+    fh.write("\n")
+PYEOF
+      then
+        break
+      fi
+      warn "JSON invalide ou incomplet (30 codes A1 à F5 de 4 chiffres requis)."
+    done
+  fi
+
+  $SUDO mkdir -p "$ENV_DIR"
+  $SUDO install -m 640 -o root -g "$SERVICE_USER" "$tmp_card" "$dest_file"
+  rm -f "$tmp_card"
+  info "Carte d'accès enregistrée dans ${dest_file} (droits restreints 640)."
 }
 
 install_ngrok() {
@@ -320,11 +447,28 @@ if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
 fi
 
 echo ""
+info "Configuration de la centrale Somfy Protexiom"
 PROTEXIOM_HOST="$(prompt_value "IP fixe de la centrale Protexiom (vide = auto-découverte DHCP)" "")"
 POLL_INTERVAL="$(prompt_value "Intervalle de scrutation en secondes" "5")"
 if [[ ! "$POLL_INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   warn "Valeur invalide, utilisation de 5 secondes."
   POLL_INTERVAL="5"
+fi
+
+PROTEXIOM_PASSWORD=""
+while [[ -z "$PROTEXIOM_PASSWORD" ]]; do
+  PROTEXIOM_PASSWORD="$(prompt_secret "Mot de passe utilisateur de la centrale Protexiom (saisie masquée)")"
+  if [[ -z "$PROTEXIOM_PASSWORD" ]]; then
+    warn "Le mot de passe de la centrale est obligatoire."
+  fi
+done
+
+collect_protexiom_card "$CARD_FILE"
+
+CYCLIC_TEST_INTERVAL_HOURS="$(prompt_value "Intervalle du test cyclique en heures (0 = désactivé)" "24")"
+if [[ ! "$CYCLIC_TEST_INTERVAL_HOURS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  warn "Valeur invalide, utilisation de 24 heures."
+  CYCLIC_TEST_INTERVAL_HOURS="24"
 fi
 
 info "Écriture de la configuration dans ${ENV_FILE}..."
@@ -362,11 +506,16 @@ POLL_INTERVAL=${POLL_INTERVAL}
 REQUEST_TIMEOUT=5
 OFFLINE_THRESHOLD=3
 
-# Optionnel : authentification carte (voir README.md)
-PROTEXIOM_PASSWORD=
-PROTEXIOM_CARD_FILE=
+# Authentification obligatoire (carte matricielle A1-F5)
+PROTEXIOM_PASSWORD=${PROTEXIOM_PASSWORD}
+PROTEXIOM_CARD_FILE=${CARD_FILE}
 PROTEXIOM_CARD_JSON=
-PROTEXIOM_FETCH_DETAILS=false
+PROTEXIOM_FETCH_DETAILS=true
+PROTEXIOM_DETAILS_INTERVAL=60
+
+# Notifications et test cyclique
+CYCLIC_TEST_INTERVAL_HOURS=${CYCLIC_TEST_INTERVAL_HOURS}
+NOTIF_PREFS_FILE=/var/lib/protexcord/notifications.json
 
 LOG_LEVEL=INFO
 EOF

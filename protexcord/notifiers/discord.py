@@ -11,8 +11,13 @@ import discord
 
 from protexcord.commands import CommandContext, handle_command
 from protexcord.config import Config
-from protexcord.formatting import SEVERITY_EMOJI, truncate_message
-from protexcord.notifiers.base import SnapshotProvider, WebhookUrlProvider
+from protexcord.formatting import SEVERITY_EMOJI, active_sensor_sections, truncate_message
+from protexcord.notifications import NotificationPreferences
+from protexcord.notifiers.base import (
+    CommandActionCallback,
+    SnapshotProvider,
+    WebhookUrlProvider,
+)
 from protexcord.state import FAULT_META, ZONE_LABELS, AlarmEvent, AlarmStatus, Severity
 
 logger = logging.getLogger(__name__)
@@ -84,6 +89,15 @@ def build_status_embed(
         ]
         embed.add_field(name="Contrôles", value="\n".join(fault_lines), inline=False)
 
+    sensor_sections = active_sensor_sections(status)
+    if sensor_sections:
+        sensor_lines = [f"{label} : **{names}**" for label, names in sensor_sections]
+        embed.add_field(
+            name="Capteurs signalés",
+            value="\n".join(sensor_lines)[:1024],
+            inline=False,
+        )
+
     if status.host:
         embed.add_field(name="IP centrale", value=f"`{status.host}`", inline=True)
     if status.gsm_signal and status.gsm_signal != "-":
@@ -102,6 +116,8 @@ class ProtexcordBot(discord.Client):
         get_snapshot: SnapshotProvider,
         on_ready_callback: Callable[[], Awaitable[None]] | None = None,
         get_webhook_url: WebhookUrlProvider | None = None,
+        notif_prefs: NotificationPreferences | None = None,
+        action_handler: CommandActionCallback | None = None,
     ) -> None:
         intents = discord.Intents.default()
         if config.discord_target_type == "channel":
@@ -111,6 +127,8 @@ class ProtexcordBot(discord.Client):
         self._get_snapshot = get_snapshot
         self._on_ready_callback = on_ready_callback
         self._get_webhook_url = get_webhook_url
+        self._notif_prefs = notif_prefs
+        self._action_handler = action_handler
         self._target: discord.abc.Messageable | None = None
         self._ready_once = False
         self._ready_event = asyncio.Event()
@@ -224,14 +242,24 @@ class ProtexcordBot(discord.Client):
             latency_ms=round(self.latency * 1000),
             webhook_url=webhook_url,
             online=online,
+            notif_prefs=self._notif_prefs,
+            prefix="!",
         )
         result = handle_command(message.content, ctx, allow_without_prefix=False)
         if result is None:
             return
         if result.kind == "status":
             await self.send_status(destination=message.channel)
+        elif result.kind == "text":
+            if result.text:
+                await message.channel.send(truncate_message(result.text, limit=1900))
+        elif self._action_handler is not None:
+            reply = await self._action_handler(result, ctx)
+            await message.channel.send(truncate_message(reply, limit=1900))
         elif result.text:
-            await message.channel.send(result.text)
+            await message.channel.send(truncate_message(result.text, limit=1900))
+        else:
+            await message.channel.send("⚠️ Cette commande n'est pas disponible actuellement.")
 
 
 class DiscordNotifier:
@@ -244,12 +272,16 @@ class DiscordNotifier:
         config: Config,
         get_snapshot: SnapshotProvider,
         get_webhook_url: WebhookUrlProvider | None = None,
+        notif_prefs: NotificationPreferences | None = None,
+        action_handler: CommandActionCallback | None = None,
     ) -> None:
         self.config = config
         self.bot = ProtexcordBot(
             config=config,
             get_snapshot=get_snapshot,
             get_webhook_url=get_webhook_url,
+            notif_prefs=notif_prefs,
+            action_handler=action_handler,
         )
         self._task: asyncio.Task[None] | None = None
 

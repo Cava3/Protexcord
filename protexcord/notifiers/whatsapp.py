@@ -18,9 +18,15 @@ from protexcord.config import Config, ConfigError, normalize_whatsapp_address
 from protexcord.formatting import (
     format_event_text,
     format_status_text,
+    to_whatsapp_markdown,
     truncate_message,
 )
-from protexcord.notifiers.base import SnapshotProvider, WebhookUrlProvider
+from protexcord.notifications import NotificationPreferences
+from protexcord.notifiers.base import (
+    CommandActionCallback,
+    SnapshotProvider,
+    WebhookUrlProvider,
+)
 from protexcord.state import AlarmEvent, AlarmStatus
 
 logger = logging.getLogger(__name__)
@@ -84,12 +90,16 @@ class TwilioWhatsAppNotifier:
         config: Config,
         get_snapshot: SnapshotProvider,
         get_webhook_url: WebhookUrlProvider | None = None,
+        notif_prefs: NotificationPreferences | None = None,
+        action_handler: CommandActionCallback | None = None,
         *,
         start_server: bool = True,
     ) -> None:
         self.config = config
         self._get_snapshot = get_snapshot
         self._get_webhook_url = get_webhook_url
+        self._notif_prefs = notif_prefs
+        self._action_handler = action_handler
         self._start_server = start_server
         self._authorized_recipients = {addr.lower() for addr in config.whatsapp_recipients}
         self._session: aiohttp.ClientSession | None = None
@@ -205,13 +215,24 @@ class TwilioWhatsAppNotifier:
             source="WhatsApp",
             webhook_url=webhook_url,
             online=online,
+            notif_prefs=self._notif_prefs,
+            prefix="",
         )
         result = handle_command(body, ctx, allow_without_prefix=True)
         if result is None:
             return build_twiml_response()
         if result.kind == "status":
             return build_twiml_response(format_status_text(status, online, last_error))
-        return build_twiml_response(result.text)
+        if result.kind == "text":
+            return build_twiml_response(
+                to_whatsapp_markdown(result.text) if result.text else None
+            )
+        if self._action_handler is not None:
+            reply = await self._action_handler(result, ctx)
+            return build_twiml_response(to_whatsapp_markdown(reply))
+        if result.text:
+            return build_twiml_response(to_whatsapp_markdown(result.text))
+        return build_twiml_response("⚠️ Cette commande n'est pas disponible actuellement.")
 
     async def _post_twilio(self, data: dict[str, str]) -> tuple[int, dict[str, object] | str]:
         if self._session is None or self._session.closed:

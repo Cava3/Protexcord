@@ -11,6 +11,13 @@ from typing import Literal
 
 TargetType = Literal["channel", "user"]
 
+CARD_ROWS: tuple[str, ...] = ("A", "B", "C", "D", "E", "F")
+CARD_COLS: tuple[str, ...] = ("1", "2", "3", "4", "5")
+REQUIRED_CARD_COORDINATES: tuple[str, ...] = tuple(
+    f"{row}{col}" for row in CARD_ROWS for col in CARD_COLS
+)
+
+_CARD_CODE_RE = re.compile(r"^\d{4}$")
 _E164_CLEAN_RE = re.compile(r"[\s.\-()]")
 _E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 
@@ -104,6 +111,44 @@ def load_env_file(path: Path) -> None:
             os.environ[key] = value
 
 
+def parse_card_json(raw: str) -> dict[str, str]:
+    """Parse et normalise un objet JSON représentant la carte matricielle."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Carte d'authentification JSON invalide : {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError('La carte d\'authentification doit être un objet JSON {"A1": "1234"}.')
+    return {str(k).strip().upper(): str(v).strip() for k, v in data.items()}
+
+
+def validate_card(card: dict[str, str]) -> None:
+    """Vérifie que la carte contient exactement les 30 codes A1–F5 à 4 chiffres."""
+    expected = set(REQUIRED_CARD_COORDINATES)
+    present = set(card)
+    missing = [coord for coord in REQUIRED_CARD_COORDINATES if coord not in present]
+    if missing:
+        preview = ", ".join(missing[:8])
+        suffix = "…" if len(missing) > 8 else ""
+        raise ConfigError(
+            f"La carte d'accès est incomplète ({len(present)}/30 codes). "
+            f"Coordonnées manquantes : {preview}{suffix}."
+        )
+    extra = sorted(present - expected)
+    if extra:
+        raise ConfigError(
+            f"Coordonnées de carte inconnues (attendues : A1 à F5) : {', '.join(extra)}."
+        )
+    invalid_codes = [
+        coord for coord in REQUIRED_CARD_COORDINATES if not _CARD_CODE_RE.match(card[coord])
+    ]
+    if invalid_codes:
+        raise ConfigError(
+            "Chaque code de la carte d'accès doit contenir exactement 4 chiffres. "
+            f"Coordonnées invalides : {', '.join(invalid_codes)}."
+        )
+
+
 def _load_card(card_json: str, card_file: str) -> dict[str, str]:
     raw = ""
     if card_json.strip():
@@ -115,13 +160,7 @@ def _load_card(card_json: str, card_file: str) -> dict[str, str]:
         raw = path.read_text(encoding="utf-8").strip()
     if not raw:
         return {}
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"Carte d'authentification JSON invalide : {exc}") from exc
-    if not isinstance(data, dict):
-        raise ConfigError('La carte d\'authentification doit être un objet JSON {"A1": "1234"}.')
-    return {str(k).strip().upper(): str(v).strip() for k, v in data.items()}
+    return parse_card_json(raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +199,11 @@ class Config:
 
     protexiom_password: str | None = None
     protexiom_card: dict[str, str] = field(default_factory=dict)
-    protexiom_fetch_details: bool = False
+    protexiom_fetch_details: bool = True
+    protexiom_details_interval: float = 60.0
+
+    cyclic_test_interval_hours: float = 24.0
+    notif_prefs_file: Path = Path("/var/lib/protexcord/notifications.json")
 
     log_level: str = "INFO"
 
@@ -194,6 +237,7 @@ class Config:
         *,
         require_discord: bool | None = None,
         require_notifiers: bool = True,
+        require_auth: bool = True,
     ) -> Config:
         if env_file is not None:
             load_env_file(env_file)
@@ -329,7 +373,35 @@ class Config:
             os.environ.get("PROTEXIOM_CARD_JSON", ""),
             os.environ.get("PROTEXIOM_CARD_FILE", ""),
         )
-        fetch_details = _parse_bool(os.environ.get("PROTEXIOM_FETCH_DETAILS"), default=False)
+        if require_auth:
+            if not password:
+                raise ConfigError("PROTEXIOM_PASSWORD est obligatoire.")
+            if not card:
+                raise ConfigError(
+                    "La carte d'accès Protexiom est obligatoire "
+                    "(renseignez PROTEXIOM_CARD_FILE ou PROTEXIOM_CARD_JSON)."
+                )
+            validate_card(card)
+        elif card:
+            validate_card(card)
+
+        fetch_details = _parse_bool(os.environ.get("PROTEXIOM_FETCH_DETAILS"), default=True)
+        details_interval = _parse_float(
+            "PROTEXIOM_DETAILS_INTERVAL",
+            os.environ.get("PROTEXIOM_DETAILS_INTERVAL"),
+            60.0,
+            minimum=10.0,
+        )
+        cyclic_test_interval_hours = _parse_float(
+            "CYCLIC_TEST_INTERVAL_HOURS",
+            os.environ.get("CYCLIC_TEST_INTERVAL_HOURS"),
+            24.0,
+            minimum=0.0,
+        )
+        notif_prefs_file = Path(
+            os.environ.get("NOTIF_PREFS_FILE", "/var/lib/protexcord/notifications.json").strip()
+            or "/var/lib/protexcord/notifications.json"
+        )
         log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO"
 
         return cls(
@@ -363,5 +435,8 @@ class Config:
             protexiom_password=password,
             protexiom_card=card,
             protexiom_fetch_details=fetch_details,
+            protexiom_details_interval=details_interval,
+            cyclic_test_interval_hours=cyclic_test_interval_hours,
+            notif_prefs_file=notif_prefs_file,
             log_level=log_level,
         )
