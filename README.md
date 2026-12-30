@@ -1,5 +1,11 @@
 # Protexcord
 
+[![CI](https://github.com/Cava3/Protexcord/actions/workflows/ci.yml/badge.svg)](https://github.com/Cava3/Protexcord/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-2%20B%20%2F%20ARMv7%2B-A22846?logo=raspberrypi&logoColor=white)](https://www.raspberrypi.com/)
+[![Canaux](https://img.shields.io/badge/notifications-Discord%20%7C%20WhatsApp-5865F2)](#fonctionnalités)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
 Passerelle légère et autonome entre une centrale d'alarme **Somfy Protexiom** (branchée en Ethernet direct sur un **Raspberry Pi 2 B**) et **Discord** et/ou **WhatsApp (Twilio + ngrok)**, conçue pour remplacer les alertes GSM 2G en fin de vie.
 
 ## Fonctionnalités
@@ -86,6 +92,11 @@ sudo /opt/protexcord/.venv/bin/protexcord --discover
 
 # Tester la connexion à la centrale (diagnostic)
 sudo /opt/protexcord/.venv/bin/protexcord --probe
+
+# Mettre à jour Protexcord (dernière version ou début de hash de commit)
+sudo /opt/protexcord/.venv/bin/protexcord --update
+sudo /opt/protexcord/.venv/bin/protexcord --update 9705a64
+sudo bash /opt/protexcord/scripts/update.sh [commit]
 ```
 
 ### Désinstallation

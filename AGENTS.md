@@ -4,9 +4,10 @@ Guide rapide pour les agents IA et contributeurs travaillant sur **Protexcord**.
 
 ## Objectif
 
-Remplacer l'alerte GSM 2G (fin de vie en France) d'une centrale **Somfy Protexiom** par une passerelle IP locale vers **Discord**, tournant sur un **Raspberry Pi 2 B** branché en Ethernet direct sur la centrale.
+Remplacer l'alerte GSM 2G (fin de vie en France) d'une centrale **Somfy Protexiom** par une passerelle IP locale vers **Discord** et/ou **WhatsApp (Twilio + ngrok)**, tournant sur un **Raspberry Pi 2 B** (ou compatible Linux).
 
-- Interface `eth0` : IP statique `192.168.50.1/24` + serveur DHCP `dnsmasq` dédié (DNS désactivé, `port=0`).
+- Mode **direct** : interface `eth0` en IP statique `192.168.50.1/24` + serveur DHCP `dnsmasq` dédié (DNS désactivé, `port=0`).
+- Mode **network** : connexion à une centrale déjà sur le LAN existant (sans toucher `eth0` ni `dnsmasq`), avec auto-détection (`--discover`).
 - Interface internet (`wlan0` dongle Wi-Fi USB ou autre) : laissée intacte par l'installeur.
 - Cible matérielle : ARMv7, 1 Go RAM → **pas de Docker obligatoire**, Python 3 léger + `venv` + `systemd`.
 
@@ -15,27 +16,42 @@ Remplacer l'alerte GSM 2G (fin de vie en France) d'une centrale **Somfy Protexio
 ```text
 protexcord/
 ├── __init__.py
+├── __main__.py
 ├── config.py        # Chargement et validation de la config (env / protexcord.env)
-├── state.py         # Modèles AlarmStatus, Event, Severity + diffing des états
-├── protexiom.py     # Client HTTP async : status.xml, auto-découverte DHCP, auth carte (optionnelle)
-├── notifier.py      # Bot Discord (embeds d'alerte + commandes !status / !ping / !probe)
-└── main.py          # Boucle principale, CLI (--check, --probe), gestion des signaux
+├── state.py         # Modèles AlarmStatus, ElementStatus, AlarmEvent, Severity + diffing
+├── storage.py       # Persistance JSON atomique (read/write/remove)
+├── queue.py         # File d'attente persistée pour retry après coupure réseau
+├── notifications.py # Types de notifications (incl. internet, systeme) + préférences JSON
+├── commands.py      # Parseur et routeur de commandes commun (Discord / WhatsApp)
+├── formatting.py    # Formatage texte / Markdown WhatsApp et rapports capteurs/batteries
+├── system_info.py   # Collecte infos Raspberry Pi (température CPU, RAM, disque, réseau)
+├── discovery.py     # Auto-découverte LAN (noms .local, OUI Somfy ARP, scan /24)
+├── ngrok.py         # Surveillance du tunnel ngrok et suivi d'URL webhook Twilio
+├── protexiom.py     # Client HTTP async : status.xml, auth carte obligatoire, pilotage zones
+├── updater.py       # Mise à jour Git / pip / systemctl (branche ou hash de commit)
+├── service.py       # ServiceRunner : scrutation, silence persisté, file retry, santé Pi
+├── main.py          # CLI (--check, --probe, --discover, --notify-webhook, --update)
+└── notifiers/
+    ├── base.py      # Interface Notifier (Protocol)
+    ├── manager.py   # MultiNotifier (fanout non bloquant)
+    ├── discord.py   # Bot Discord (embeds d'alerte + commandes préfixées !)
+    └── whatsapp.py  # Client Twilio WhatsApp + webhook aiohttp (signature HMAC-SHA1)
 scripts/
 ├── install.sh       # Installeur interactif idempotent (compatible curl | bash via /dev/tty)
+├── update.sh        # Mise à jour (optionnel : début de hash de commit Git)
 └── uninstall.sh     # Désinstallation propre
 systemd/
-└── protexcord.service
+├── protexcord.service
+└── protexcord-ngrok.service
 tests/
-├── test_config.py
-├── test_state.py
-└── test_protexiom.py
+└── test_*.py
 .github/workflows/
-└── ci.yml           # ruff + pytest
+└── ci.yml           # ruff + pytest (Python 3.10, 3.11, 3.12)
 ```
 
 ## Protocole Somfy Protexiom (local, non officiel)
 
-1. **`GET http://<ip>/status.xml`** (sans authentification, encodage `iso-8859-15` ou `utf-8`) :
+1. **`GET http(s)://<ip>/status.xml`** (sans authentification, encodage `iso-8859-15` ou `utf-8`, certificats auto-signés autorisés en local) :
    - `<zone0>`, `<zone1>`, `<zone2>` : Zones A, B, C (`on` / `off`)
    - `<defaut0>` : Piles (`ok` / `nok`)
    - `<defaut1>` : Liaisons radio / communication (`ok` / `nok`)
@@ -43,18 +59,17 @@ tests/
    - `<defaut3>` : Intrusion / autoprotection boîtier (`ok` / `nok`)
    - `<defaut4>` : Défaut global / alarme / GSM (`ok` / `nok`)
    - Champs optionnels selon firmware : `<gsm>`, `<recgsm>`, `<opegsm>`, `<camera>`
-2. **Authentification optionnelle (`/fr/login.htm`)** :
-   - La centrale demande une coordonnée aléatoire de la carte matricielle (A1–F5, 30 codes à 4 chiffres) en plus du mot de passe.
-   - Toujours refermer la session proprement (`/fr/logout.htm` si disponible), car les centrales Protexiom limitent fortement les sessions concurrentes.
-   - Les variations entre firmwares (Protexiom 600, 5000, Protexial IO) doivent rester tolérées : utiliser `protexcord --probe` sur une vraie centrale pour vérifier les champs exacts.
+2. **Authentification carte matricielle (`/fr/login.htm`)** :
+   - Obligatoire en service normal pour lire les capteurs (`/fr/u_plistelmt.htm` / `/fr/u_listelmt.htm`) et piloter les zones (`/fr/u_pilotage.htm`).
+   - Toujours refermer la session proprement (`/fr/logout.htm`) et sérialiser via `_auth_lock`.
 
 ## Conventions de développement
 
 - Python `>=3.10`, typage moderne (`X | None`, `list[...]`), formatage et lint via `ruff`.
 - Dépendances minimales (`discord.py` et `aiohttp` uniquement en runtime ; `xml.etree.ElementTree` et `html.parser` en stdlib).
-- Ne jamais committer de secrets (`*.env`, tokens Discord, codes de carte d'authentification, captures HTML/XML brutes).
-- Garder l'installeur `scripts/install.sh` **idempotent** et capable de lire les réponses depuis `/dev/tty` lors d'un `curl ... | bash`.
-- Toute modification de parsing XML, de détection d'événements ou de config doit être couverte par un test unitaire dans `tests/`.
+- Ne jamais committer de secrets (`*.env`, tokens Discord/Twilio/ngrok, cartes d'authentification, captures HTML/XML brutes).
+- Garder `scripts/install.sh` **idempotent**, capable de lire depuis `/dev/tty` et d'échapper les secrets dans `protexcord.env` et `ngrok.yml`.
+- Toute modification de parsing, d'événements, de persistance ou de config doit être couverte par un test unitaire dans `tests/`.
 
 ## Commandes utiles
 
@@ -68,15 +83,13 @@ pip install -r requirements-dev.txt
 ruff check .
 pytest
 
-# Lancer en diagnostic sur la centrale
-python -m protexcord --probe
-
-# Valider la configuration sans démarrer le bot
+# Diagnostic / découverte / validation
 python -m protexcord --check
+python -m protexcord --probe
+python -m protexcord --discover
+
+# Mise à jour (branche main ou commit précis)
+python -m protexcord --update
+python -m protexcord --update 9705a64
+sudo bash scripts/update.sh [commit]
 ```
-
-## Notes pour la suite (améliorations possibles)
-
-- Ajuster le parsing de `/fr/login.htm` et `/fr/u_listelmt.htm` à partir d'une vraie capture `protexcord --probe` sur la centrale de l'utilisateur.
-- Ajouter éventuellement un mode simulation (`--simulate`) pour tester les alertes Discord sans centrale branchée.
-- Ajouter la traduction des noms de capteurs depuis la centrale si l'auth carte est activée.
