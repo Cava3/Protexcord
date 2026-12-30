@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import tempfile
 import unicodedata
 from enum import Enum
 from pathlib import Path
+
+from protexcord.storage import read_json_file, write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +22,8 @@ class NotificationType(str, Enum):
     BATTERY = "batterie"
     RADIO = "radio"
     DISCONNECT = "deconnexion"
+    INTERNET = "internet"
+    SYSTEM = "systeme"
     CYCLIC_TEST = "test"
     STARTUP = "demarrage"
 
@@ -43,6 +44,14 @@ NOTIFICATION_META: dict[NotificationType, tuple[str, str]] = {
     NotificationType.DISCONNECT: (
         "Déconnexion",
         "Perte et reprise de connexion avec la centrale",
+    ),
+    NotificationType.INTERNET: (
+        "Reprise Internet",
+        "Notification après récupération de la connexion réseau / box",
+    ),
+    NotificationType.SYSTEM: (
+        "Système Raspberry Pi",
+        "Alertes température CPU (> 85 °C) et stockage (> 90 %)",
     ),
     NotificationType.CYCLIC_TEST: (
         "Test cyclique",
@@ -79,6 +88,19 @@ _ALIASES: dict[str, NotificationType] = {
     "connexion": NotificationType.DISCONNECT,
     "offline": NotificationType.DISCONNECT,
     "deconn": NotificationType.DISCONNECT,
+    "reseau": NotificationType.INTERNET,
+    "network": NotificationType.INTERNET,
+    "box": NotificationType.INTERNET,
+    "reprise": NotificationType.INTERNET,
+    "sys": NotificationType.SYSTEM,
+    "system": NotificationType.SYSTEM,
+    "pi": NotificationType.SYSTEM,
+    "rpi": NotificationType.SYSTEM,
+    "temperature": NotificationType.SYSTEM,
+    "temp": NotificationType.SYSTEM,
+    "disque": NotificationType.SYSTEM,
+    "disk": NotificationType.SYSTEM,
+    "stockage": NotificationType.SYSTEM,
     "cyclique": NotificationType.CYCLIC_TEST,
     "test_cyclique": NotificationType.CYCLIC_TEST,
     "heartbeat": NotificationType.CYCLIC_TEST,
@@ -134,6 +156,10 @@ def infer_notification_type(event_code: str) -> NotificationType | None:
         return NotificationType.ALARM
     if code in {"alarm_offline", "alarm_online"}:
         return NotificationType.DISCONNECT
+    if code in {"internet_online", "internet_restored"}:
+        return NotificationType.INTERNET
+    if code.startswith("system_"):
+        return NotificationType.SYSTEM
     if code == "cyclic_test":
         return NotificationType.CYCLIC_TEST
     if code == "service_started":
@@ -161,14 +187,8 @@ class NotificationPreferences:
         prefs = cls(path=path)
         if not path.is_file():
             return prefs
-        try:
-            raw_data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(
-                "Impossible de lire %s (%s) ; utilisation des réglages par défaut.",
-                path,
-                exc,
-            )
+        raw_data = read_json_file(path)
+        if raw_data is None:
             return prefs
         if not isinstance(raw_data, dict):
             logger.warning("Format invalide dans %s ; utilisation des réglages par défaut.", path)
@@ -184,24 +204,7 @@ class NotificationPreferences:
         if self.path is None:
             return
         payload = {notif_type.value: self._states[notif_type] for notif_type in NotificationType}
-        encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=".notif_prefs_",
-                suffix=".tmp",
-                dir=str(self.path.parent),
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-                    tmp_file.write(encoded)
-                os.replace(tmp_name, self.path)
-            except BaseException:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-                raise
-        except OSError as exc:
-            logger.error("Impossible d'enregistrer les préférences dans %s : %s", self.path, exc)
+        write_json_atomic(self.path, payload, prefix=".notif_prefs_")
 
     def is_enabled(self, notif_type: NotificationType) -> bool:
         return self._states.get(notif_type, True)

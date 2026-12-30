@@ -700,18 +700,34 @@ if [[ ! "$CYCLIC_TEST_INTERVAL_HOURS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   CYCLIC_TEST_INTERVAL_HOURS="24"
 fi
 
+escape_env_value() {
+  local raw="$1"
+  local escaped="$raw"
+  escaped="${escaped//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf '"%s"' "$escaped"
+}
+
+escape_yaml_value() {
+  local raw="$1"
+  RAW_YAML_VAL="$raw" "${INSTALL_DIR}/.venv/bin/python" -c 'import json, os; print(json.dumps(os.environ["RAW_YAML_VAL"]))'
+}
+
 info "Écriture de la configuration dans ${ENV_FILE}..."
 $SUDO mkdir -p "$ENV_DIR"
+ESCAPED_PROTEXIOM_PASSWORD="$(escape_env_value "$PROTEXIOM_PASSWORD")"
+ESCAPED_DISCORD_BOT_TOKEN="$(escape_env_value "$DISCORD_BOT_TOKEN")"
+ESCAPED_TWILIO_AUTH_TOKEN="$(escape_env_value "$TWILIO_AUTH_TOKEN")"
 $SUDO tee "$ENV_FILE" >/dev/null <<EOF
 # Généré par scripts/install.sh
 DISCORD_ENABLED=${DISCORD_ENABLED}
-DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
+DISCORD_BOT_TOKEN=${ESCAPED_DISCORD_BOT_TOKEN}
 DISCORD_TARGET_TYPE=${DISCORD_TARGET_TYPE}
 DISCORD_TARGET_ID=${DISCORD_TARGET_ID}
 
 WHATSAPP_ENABLED=${WHATSAPP_ENABLED}
 TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID}
-TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}
+TWILIO_AUTH_TOKEN=${ESCAPED_TWILIO_AUTH_TOKEN}
 TWILIO_WHATSAPP_FROM=${TWILIO_WHATSAPP_FROM}
 WHATSAPP_RECIPIENTS=${WHATSAPP_RECIPIENTS}
 TWILIO_CONTENT_SID=${TWILIO_CONTENT_SID}
@@ -737,7 +753,7 @@ REQUEST_TIMEOUT=5
 OFFLINE_THRESHOLD=3
 
 # Authentification obligatoire (carte matricielle A1-F5)
-PROTEXIOM_PASSWORD=${PROTEXIOM_PASSWORD}
+PROTEXIOM_PASSWORD=${ESCAPED_PROTEXIOM_PASSWORD}
 PROTEXIOM_CARD_FILE=${CARD_FILE}
 PROTEXIOM_CARD_JSON=
 PROTEXIOM_FETCH_DETAILS=true
@@ -754,16 +770,17 @@ $SUDO chmod 640 "$ENV_FILE"
 
 if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
   info "Écriture de la configuration ngrok dans ${NGROK_CONF}..."
+  ESCAPED_NGROK_AUTHTOKEN="$(escape_yaml_value "$NGROK_AUTHTOKEN")"
   {
     printf 'version: "2"\n'
-    printf 'authtoken: %s\n' "$NGROK_AUTHTOKEN"
+    printf 'authtoken: %s\n' "$ESCAPED_NGROK_AUTHTOKEN"
     printf 'web_addr: 127.0.0.1:4040\n'
     printf 'tunnels:\n'
     printf '  protexcord-whatsapp:\n'
     printf '    proto: http\n'
     printf '    addr: 127.0.0.1:%s\n' "$TWILIO_WEBHOOK_PORT"
     if [[ -n "$NGROK_DOMAIN" ]]; then
-      printf '    domain: %s\n' "$NGROK_DOMAIN"
+      printf '    domain: %s\n' "$(escape_yaml_value "$NGROK_DOMAIN")"
     fi
   } | $SUDO tee "$NGROK_CONF" >/dev/null
   $SUDO chown root:"$SERVICE_USER" "$NGROK_CONF"

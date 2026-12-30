@@ -170,6 +170,32 @@ def _normalize_webhook_path(raw: str) -> str:
     return path
 
 
+def _unescape_double_quoted(value: str) -> str:
+    """Dé-échappe \\\\, \\", \\n, \\r dans une valeur entre guillemets doubles."""
+    out: list[str] = []
+    i = 0
+    length = len(value)
+    while i < length:
+        ch = value[i]
+        if ch == "\\" and i + 1 < length:
+            nxt = value[i + 1]
+            if nxt in {'"', "\\"}:
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "r":
+                out.append("\r")
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def load_env_file(path: Path) -> None:
     """Charge un fichier KEY=VALUE simple dans os.environ sans écraser l'existant."""
     if not path.is_file():
@@ -181,7 +207,9 @@ def load_env_file(path: Path) -> None:
         key, _, value = line.partition("=")
         key = key.strip()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = _unescape_double_quoted(value[1:-1])
+        elif len(value) >= 2 and value[0] == "'" and value[-1] == "'":
             value = value[1:-1]
         if key and key not in os.environ:
             os.environ[key] = value
@@ -312,7 +340,6 @@ class Config:
         cls,
         env_file: Path | None = None,
         *,
-        require_discord: bool | None = None,
         require_notifiers: bool = True,
         require_auth: bool = True,
         require_host: bool | None = None,
@@ -320,7 +347,7 @@ class Config:
         if env_file is not None:
             load_env_file(env_file)
 
-        enforce_notifiers = require_notifiers if require_discord is None else require_discord
+        enforce_notifiers = require_notifiers
         enforce_host = require_auth if require_host is None else require_host
 
         # --- WhatsApp / Twilio ---

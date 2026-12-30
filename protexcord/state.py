@@ -41,6 +41,7 @@ class ElementStatus:
     radio_fault: bool = False
     door_open: bool = False
     tamper_or_alarm: bool = False
+    element_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +192,22 @@ def diff_statuses(previous: AlarmStatus | None, current: AlarmStatus) -> list[Al
     return events
 
 
+def _index_elements(elements: Sequence[ElementStatus]) -> dict[str, ElementStatus]:
+    """Indexe les capteurs par ``element_id`` si présent, sinon par ``(name, occurrence)``."""
+    indexed: dict[str, ElementStatus] = {}
+    name_counts: dict[str, int] = {}
+    for el in elements:
+        if el.element_id:
+            key = f"id:{el.element_id}"
+            if key not in indexed:
+                indexed[key] = el
+                continue
+        count = name_counts.get(el.name, 0)
+        name_counts[el.name] = count + 1
+        indexed[f"name:{el.name}#{count}"] = el
+    return indexed
+
+
 def diff_elements(
     previous: Sequence[ElementStatus] | None,
     current: Sequence[ElementStatus],
@@ -202,13 +219,14 @@ def diff_elements(
         return []
 
     timestamp = now or datetime.now(timezone.utc)
-    prev_by_name = {el.name: el for el in previous}
-    curr_by_name = {el.name: el for el in current}
+    prev_by_key = _index_elements(previous)
+    curr_by_key = _index_elements(current)
     events: list[AlarmEvent] = []
 
-    for name in sorted(set(prev_by_name) & set(curr_by_name)):
-        old_el = prev_by_name[name]
-        new_el = curr_by_name[name]
+    for key in sorted(set(prev_by_key) & set(curr_by_key)):
+        old_el = prev_by_key[key]
+        new_el = curr_by_key[key]
+        name = new_el.name
 
         if old_el.battery_low != new_el.battery_low:
             if new_el.battery_low:

@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import re
 
-from protexcord.state import FAULT_META, ZONE_LABELS, AlarmEvent, AlarmStatus, Severity
+from protexcord.state import (
+    FAULT_META,
+    ZONE_LABELS,
+    AlarmEvent,
+    AlarmStatus,
+    ElementStatus,
+    Severity,
+)
 
 SEVERITY_EMOJI: dict[Severity, str] = {
     Severity.INFO: "ℹ️",
@@ -138,3 +145,59 @@ def format_webhook_notification(
         ]
     )
     return truncate_message("\n".join(lines), limit=limit)
+
+
+def format_elements_list(elements: tuple[ElementStatus, ...]) -> str:
+    """Formate la liste complète des capteurs et de leurs états."""
+    lines = [f"**Capteurs connus ({len(elements)})**"]
+    for el in sorted(elements, key=lambda item: (item.name.lower(), item.element_id or "")):
+        issues: list[str] = []
+        if el.tamper_or_alarm:
+            issues.append("🚨 alarme/autoprotection")
+        if el.door_open:
+            issues.append("🚪 ouvert/déclenché")
+        if el.battery_low:
+            issues.append("🔋 pile faible")
+        if el.radio_fault:
+            issues.append("📡 défaut radio")
+        if issues:
+            lines.append(f"• **{el.name}** — {', '.join(issues)}")
+        else:
+            lines.append(f"• 🟢 **{el.name}** — OK")
+    return "\n".join(lines)
+
+
+def format_batteries_list(
+    elements: tuple[ElementStatus, ...] | None,
+    status: AlarmStatus | None,
+) -> str:
+    """Formate la liste des capteurs ayant une batterie faible."""
+    global_fault = bool(status and status.faults.get("defaut0"))
+    if elements is None:
+        if global_fault:
+            return (
+                "🔋 **Alerte piles active** (`defaut0` = `nok`), mais la liste détaillée "
+                "des capteurs n'a pas encore pu être récupérée."
+            )
+        return (
+            "ℹ️ La liste détaillée des capteurs n'est pas encore disponible "
+            "(essayez `!ping` pour vérifier la communication avec la centrale)."
+        )
+
+    low = [
+        el.name
+        for el in sorted(elements, key=lambda item: (item.name.lower(), item.element_id or ""))
+        if el.battery_low
+    ]
+    if low:
+        lines = [f"🔋 **Batteries faibles ({len(low)})**"]
+        lines.extend(f"• **{name}**" for name in low)
+        return "\n".join(lines)
+
+    if global_fault:
+        return (
+            "🔋 La centrale signale un **défaut piles global** (`defaut0` = `nok`), "
+            "mais aucun capteur individuel n'est remonté en pile faible "
+            "(il peut s'agir de la centrale elle-même ou d'un équipement non listé)."
+        )
+    return f"🟢 Toutes les batteries sont OK ({len(elements)} capteur(s) vérifié(s))."

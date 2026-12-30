@@ -52,7 +52,7 @@ _BUTTON_NAME_RE = re.compile(r'name=["\'](btn_zone_(?:on|off)_[A-C]+)["\']', re.
 
 # Extraction des tableaux JS de u_plistelmt.htm / u_listelmt.htm
 _JS_ELEMENT_FIELD_RE = re.compile(
-    r"(?:var\s+)?(elt_name|elt_pile|elt_onde|elt_porte|elt_maison)"
+    r"(?:var\s+)?(elt_id|elt_name|elt_pile|elt_onde|elt_porte|elt_maison)"
     r"\s*(?:\[\s*(\d+)\s*\]\s*=\s*|\s*=\s*new\s+Array\s*\()(.*?)(?:;|\))",
     re.IGNORECASE | re.DOTALL,
 )
@@ -67,6 +67,21 @@ _PILOTAGE_PATHS: tuple[str, ...] = ("/fr/u_pilotage.htm", "/fr/mu_pilotage.htm")
 
 class ProtexiomError(RuntimeError):
     """Erreur de communication, d'authentification ou de parsing avec la centrale."""
+
+
+class PartialZoneCommandError(ProtexiomError):
+    """Levée lorsqu'une commande multi-zones n'a été appliquée que partiellement."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        applied_zones: tuple[str, ...],
+        failed_zones: tuple[str, ...],
+    ) -> None:
+        super().__init__(message)
+        self.applied_zones = applied_zones
+        self.failed_zones = failed_zones
 
 
 def discover_host_from_leases(leases_file: Path) -> str | None:
@@ -210,6 +225,8 @@ def _parse_elements_js(html: str) -> list[ElementStatus]:
         onde = entry.get("elt_onde", "").lower()
         porte = entry.get("elt_porte", "").lower()
         maison = entry.get("elt_maison", "").lower()
+        raw_id = entry.get("elt_id", "").strip()
+        element_id = raw_id or f"elt_{idx}"
         elements.append(
             ElementStatus(
                 name=name,
@@ -219,6 +236,7 @@ def _parse_elements_js(html: str) -> list[ElementStatus]:
                 tamper_or_alarm=(
                     "housenok" in maison or "maisonnok" in maison or "alarme" in maison
                 ),
+                element_id=element_id,
             )
         )
     return elements
@@ -235,7 +253,8 @@ class _ElementTableParser(HTMLParser):
         self._current_cell_classes: list[str] = []
         self._current_row_cells: list[str] = []
         self._current_row_classes: list[str] = []
-        self.rows: list[tuple[list[str], str]] = []
+        self._current_row_id: str | None = None
+        self.rows: list[tuple[list[str], str, str | None]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
@@ -244,10 +263,15 @@ class _ElementTableParser(HTMLParser):
             self._in_row = True
             self._current_row_cells = []
             self._current_row_classes = [attr_map.get("class", "")]
+            self._current_row_id = (
+                attr_map.get("id", "").strip() or attr_map.get("data-id", "").strip() or None
+            )
         elif self._in_row and tag_l in {"td", "th"}:
             self._in_cell = True
             self._current_cell_text = []
             self._current_cell_classes = [attr_map.get("class", "")]
+            if self._current_row_id is None:
+                self._current_row_id = attr_map.get("data-id", "").strip() or None
         elif self._in_row:
             cls = attr_map.get("class", "")
             if cls:
@@ -267,7 +291,11 @@ class _ElementTableParser(HTMLParser):
         elif tag_l == "tr" and self._in_row:
             if any(self._current_row_cells):
                 self.rows.append(
-                    (self._current_row_cells, " ".join(self._current_row_classes).lower())
+                    (
+                        self._current_row_cells,
+                        " ".join(self._current_row_classes).lower(),
+                        self._current_row_id,
+                    )
                 )
             self._in_row = False
 
@@ -286,7 +314,7 @@ def _parse_elements_table(html: str) -> list[ElementStatus]:
         "doornok",
         "housenok",
     )
-    for cells, classes in parser.rows:
+    for row_idx, (cells, classes, row_id) in enumerate(parser.rows):
         has_status_marker = any(token in classes for token in status_tokens)
         row_text = " ".join(cells).lower()
         if not has_status_marker and not any(
@@ -303,6 +331,7 @@ def _parse_elements_table(html: str) -> list[ElementStatus]:
                 radio_fault=("comnok" in classes or "défaut radio" in row_text),
                 door_open=("doornok" in classes or "ouvert" in row_text),
                 tamper_or_alarm=("housenok" in classes or "autoprotection" in row_text),
+                element_id=row_id or f"row_{row_idx}",
             )
         )
     return elements
@@ -367,7 +396,9 @@ class ProtexiomClient:
     async def start(self) -> None:
         if self._session is None or self._session.closed:
             timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
-            self._session = aiohttp.ClientSession(timeout=timeout)
+            # La centrale est sur le réseau local : les certificats auto-signés sont autorisés.
+            connector = aiohttp.TCPConnector(ssl=False)
+            self._session = aiohttp.ClientSession(timeout=timeout, connector=connector)
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
@@ -483,10 +514,13 @@ class ProtexiomClient:
         base = self.config.base_url(host)
         cookie_jar = aiohttp.CookieJar(unsafe=True)
         timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
+        connector = aiohttp.TCPConnector(ssl=False)
 
         async with (
             self._auth_lock,
-            aiohttp.ClientSession(timeout=timeout, cookie_jar=cookie_jar) as auth_session,
+            aiohttp.ClientSession(
+                timeout=timeout, cookie_jar=cookie_jar, connector=connector
+            ) as auth_session,
         ):
             try:
                 login_path, login_html = await self._first_ok_get(
@@ -555,23 +589,39 @@ class ProtexiomClient:
     async def set_zones(self, zones: Sequence[str], *, arm: bool) -> tuple[str, ...]:
         """Arme ou désarme les zones indiquées via u_pilotage.htm."""
         normalized = _normalize_zones(zones)
+        applied_zones: list[str] = []
         async with self._authenticated_session() as (auth_session, base):
             pilotage_path, page_html = await self._first_ok_get(
                 auth_session, base, _PILOTAGE_PATHS
             )
             buttons = _resolve_zone_buttons(normalized, arm=arm, page_html=page_html)
             for button in buttons:
+                btn_suffix = button.rsplit("_", 1)[-1].upper()
+                btn_zones = tuple(ch for ch in btn_suffix if ch in {"A", "B", "C"}) or normalized
                 payload = {"hidden": "hidden", button: "1"}
-                async with auth_session.post(f"{base}{pilotage_path}", data=payload) as resp:
-                    if resp.status != 200:
+                try:
+                    async with auth_session.post(f"{base}{pilotage_path}", data=payload) as resp:
+                        if resp.status != 200:
+                            raise ProtexiomError(
+                                f"Échec commande {button} sur {pilotage_path} : HTTP {resp.status}."
+                            )
+                        body = decode_protexiom_bytes(await resp.read())
+                    if _is_login_failed(body):
                         raise ProtexiomError(
-                            f"Échec commande {button} sur {pilotage_path} : HTTP {resp.status}."
+                            "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
                         )
-                    body = decode_protexiom_bytes(await resp.read())
-                if _is_login_failed(body):
-                    raise ProtexiomError(
-                        "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
-                    )
+                except ProtexiomError as exc:
+                    if applied_zones:
+                        applied_tuple = tuple(sorted(set(applied_zones)))
+                        failed_tuple = tuple(z for z in normalized if z not in applied_tuple)
+                        raise PartialZoneCommandError(
+                            f"Application partielle : zones {', '.join(applied_tuple)} traitées, "
+                            f"échec sur {', '.join(failed_tuple)} ({exc}).",
+                            applied_zones=applied_tuple,
+                            failed_zones=failed_tuple,
+                        ) from exc
+                    raise
+                applied_zones.extend(btn_zones)
         return normalized
 
     async def arm_zones(self, zones: Sequence[str] = ("A", "B", "C")) -> tuple[str, ...]:

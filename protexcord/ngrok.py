@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -15,6 +14,7 @@ from typing import Any
 import aiohttp
 
 from protexcord.config import Config
+from protexcord.storage import read_json_file, write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +70,10 @@ class NgrokStateStore:
         self.path = path
 
     def load(self) -> str | None:
-        try:
-            if not self.path.is_file():
-                return None
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                value = str(data.get("webhook_url", "")).strip()
-                return value or None
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Impossible de lire l'état ngrok (%s) : %s", self.path, exc)
+        data = read_json_file(self.path)
+        if isinstance(data, dict):
+            value = str(data.get("webhook_url", "")).strip()
+            return value or None
         return None
 
     def save(self, webhook_url: str) -> None:
@@ -86,14 +81,7 @@ class NgrokStateStore:
             "webhook_url": webhook_url,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            logger.warning("Impossible d'enregistrer l'état ngrok (%s) : %s", self.path, exc)
+        write_json_atomic(self.path, payload, prefix=".ngrok_state_")
 
 
 WebhookChangeCallback = Callable[[WebhookChange], Awaitable[bool]]
