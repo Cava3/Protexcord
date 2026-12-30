@@ -137,7 +137,7 @@ def test_from_env_invalid_target_id_raises(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_from_env_probe_allows_missing_discord_and_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_env(monkeypatch)
-    cfg = Config.from_env(require_discord=False, require_auth=False)
+    cfg = Config.from_env(require_notifiers=False, require_auth=False)
     assert cfg.discord_bot_token == ""
     assert cfg.discord_target_id == 0
     assert cfg.has_auth is False
@@ -190,7 +190,7 @@ def test_from_env_card_file_normalizes_keys(
     monkeypatch.setenv("PROTEXIOM_PASSWORD", "secret")
     monkeypatch.setenv("PROTEXIOM_CARD_FILE", str(card_path))
 
-    cfg = Config.from_env(require_discord=False)
+    cfg = Config.from_env(require_notifiers=False)
     assert cfg.has_auth is True
     assert cfg.protexiom_card["A1"] == "1001"
     assert cfg.protexiom_card["F5"] == "1030"
@@ -337,3 +337,18 @@ def test_from_env_invalid_connection_mode(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("PROTEXIOM_CONNECTION_MODE", "wifi-magic")
     with pytest.raises(ConfigError, match="PROTEXIOM_CONNECTION_MODE"):
         Config.from_env(require_notifiers=False, require_auth=False)
+
+
+def test_load_env_file_unescapes_double_quoted_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from protexcord.config import load_env_file
+
+    env_file = tmp_path / "protexcord.env"
+    env_file.write_text('PROTEXIOM_PASSWORD="p@ss\\"w\\\\rd #1 $x"\n', encoding="utf-8")
+    monkeypatch.delenv("PROTEXIOM_PASSWORD", raising=False)
+    load_env_file(env_file)
+    assert os.environ["PROTEXIOM_PASSWORD"] == 'p@ss"w\\rd #1 $x'
+

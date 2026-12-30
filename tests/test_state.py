@@ -85,3 +85,20 @@ def test_diff_elements_detects_sensor_transitions() -> None:
         Severity.CRITICAL
     )
     assert ("battery_ok", "Batterie rétablie : Salon") in by_pair
+
+
+def test_diff_elements_handles_duplicate_names_with_ids() -> None:
+    prev = [
+        ElementStatus(name="Détecteur", element_id="elt_0", battery_low=False),
+        ElementStatus(name="Détecteur", element_id="elt_1", battery_low=False),
+    ]
+    curr = [
+        ElementStatus(name="Détecteur", element_id="elt_0", battery_low=True),
+        ElementStatus(name="Détecteur", element_id="elt_1", battery_low=False),
+        ElementStatus(name="Nouveau capteur", element_id="elt_2", door_open=True),
+    ]
+    events = diff_elements(prev, curr)
+    assert len(events) == 1
+    assert events[0].code == "battery_low"
+    assert events[0].title == "Batterie faible : Détecteur"
+
