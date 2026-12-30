@@ -375,9 +375,14 @@ class ProtexiomClient:
             self._session = None
 
     def resolve_host(self) -> str:
-        """Retourne l'IP configurée ou celle trouvée dans dnsmasq.leases."""
+        """Retourne l'IP/hôte configuré ou celui trouvé dans dnsmasq.leases (mode direct)."""
         if self.config.protexiom_host:
             return self.config.protexiom_host
+        if self.config.protexiom_connection_mode == "network":
+            raise ProtexiomError(
+                "Aucune adresse Protexiom configurée en mode réseau existant "
+                "(renseignez PROTEXIOM_HOST ou lancez protexcord --discover)."
+            )
         discovered = discover_host_from_leases(self.config.dhcp_leases_file)
         if discovered:
             return discovered

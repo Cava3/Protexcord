@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from protexcord.config import REQUIRED_CARD_COORDINATES, Config, ConfigError
+from protexcord.config import (
+    REQUIRED_CARD_COORDINATES,
+    Config,
+    ConfigError,
+    parse_protexiom_endpoint,
+)
 
 
 def _valid_card() -> dict[str, str]:
@@ -41,6 +46,7 @@ def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "NGROK_CHECK_INTERVAL",
         "WHATSAPP_WEBHOOK_PUBLIC_URL",
         "WHATSAPP_WEBHOOK_STATE_FILE",
+        "PROTEXIOM_CONNECTION_MODE",
         "PROTEXIOM_HOST",
         "PROTEXIOM_PORT",
         "PROTEXIOM_USE_HTTPS",
@@ -255,3 +261,79 @@ def test_from_env_no_channel_enabled_raises(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("WHATSAPP_ENABLED", "false")
     with pytest.raises(ConfigError, match="Au moins un canal"):
         Config.from_env()
+
+
+def test_parse_protexiom_endpoint_variants() -> None:
+    assert parse_protexiom_endpoint("192.168.1.42") == ("192.168.1.42", 80, False)
+    assert parse_protexiom_endpoint("protexiom.local") == ("protexiom.local", 80, False)
+    assert parse_protexiom_endpoint("192.168.1.42:8080") == ("192.168.1.42", 8080, False)
+    assert parse_protexiom_endpoint("http://192.168.1.42/fr/login.htm") == (
+        "192.168.1.42",
+        80,
+        False,
+    )
+    assert parse_protexiom_endpoint("http://192.168.1.42:8088/status.xml") == (
+        "192.168.1.42",
+        8088,
+        False,
+    )
+    assert parse_protexiom_endpoint("https://alarme.local/") == ("alarme.local", 443, True)
+    assert parse_protexiom_endpoint("https://alarme.local:8443/m") == ("alarme.local", 8443, True)
+    assert parse_protexiom_endpoint("192.168.1.42/m", default_port=8080) == (
+        "192.168.1.42",
+        8080,
+        False,
+    )
+    assert parse_protexiom_endpoint("[::1]:8080") == ("::1", 8080, False)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "ftp://192.168.1.42",
+        "http://",
+        "192.168.1.42:99999",
+        "192.168.1.42:abc",
+        "http://192.168.1.42 foo",
+    ],
+)
+def test_parse_protexiom_endpoint_invalid(raw: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_protexiom_endpoint(raw)
+
+
+def test_from_env_network_mode_requires_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("PROTEXIOM_CONNECTION_MODE", "network")
+    _set_valid_auth(monkeypatch)
+
+    with pytest.raises(ConfigError, match="PROTEXIOM_HOST est obligatoire"):
+        Config.from_env(require_notifiers=False)
+
+    # `--discover` peut charger la config sans PROTEXIOM_HOST
+    cfg = Config.from_env(require_notifiers=False, require_auth=False, require_host=False)
+    assert cfg.protexiom_connection_mode == "network"
+    assert cfg.protexiom_host is None
+
+
+def test_from_env_network_mode_accepts_full_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("PROTEXIOM_CONNECTION_MODE", "network")
+    monkeypatch.setenv("PROTEXIOM_HOST", "https://protexiom.local:8443/fr/login.htm")
+    _set_valid_auth(monkeypatch)
+
+    cfg = Config.from_env(require_notifiers=False)
+    assert cfg.protexiom_connection_mode == "network"
+    assert cfg.protexiom_host == "protexiom.local"
+    assert cfg.protexiom_port == 8443
+    assert cfg.protexiom_use_https is True
+    assert cfg.base_url(cfg.protexiom_host) == "https://protexiom.local:8443"
+
+
+def test_from_env_invalid_connection_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("PROTEXIOM_CONNECTION_MODE", "wifi-magic")
+    with pytest.raises(ConfigError, match="PROTEXIOM_CONNECTION_MODE"):
+        Config.from_env(require_notifiers=False, require_auth=False)

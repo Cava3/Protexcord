@@ -18,6 +18,7 @@ from typing import Literal
 from protexcord import __version__
 from protexcord.commands import CommandContext, CommandResult
 from protexcord.config import Config, ConfigError
+from protexcord.discovery import discover_alarms
 from protexcord.formatting import format_webhook_notification
 from protexcord.ngrok import NgrokMonitor, WebhookChange
 from protexcord.notifications import (
@@ -803,6 +804,46 @@ async def _run_probe(config: Config) -> int:
     return 0
 
 
+async def _run_discover(
+    config: Config,
+    *,
+    as_json: bool,
+    timeout: float,
+    full_scan: bool,
+) -> int:
+    alarms = await discover_alarms(
+        port=config.protexiom_port,
+        use_https=config.protexiom_use_https,
+        timeout=timeout,
+        full_scan=full_scan,
+    )
+    if as_json:
+        print(json.dumps([alarm.to_dict() for alarm in alarms], indent=2, ensure_ascii=False))
+        return 0 if alarms else 1
+
+    if not alarms:
+        print("Aucune centrale Somfy Protexiom détectée automatiquement sur le réseau local.")
+        print(
+            "Astuce : vérifiez le menu réseau/IP sur le clavier LCD de l'alarme ou la liste "
+            "des appareils connectés de votre box/routeur."
+        )
+        return 1
+
+    print(f"{len(alarms)} centrale(s) Somfy Protexiom détectée(s) :")
+    for idx, alarm in enumerate(alarms, start=1):
+        meta: list[str] = []
+        if alarm.hostname:
+            meta.append(f"hôte : {alarm.hostname}")
+        if alarm.vendor and alarm.mac:
+            meta.append(f"{alarm.vendor} ({alarm.mac})")
+        elif alarm.mac:
+            meta.append(f"MAC : {alarm.mac}")
+        meta.append(f"source : {alarm.source}")
+        zones = ", ".join(alarm.active_zones) or "aucune zone armée"
+        print(f"  {idx}) {alarm.url} [{', '.join(meta)} — {zones}]")
+    return 0
+
+
 async def _run_notify_webhook(config: Config, timeout: float) -> int:
     if not config.whatsapp_enabled:
         print("WhatsApp n'est pas activé dans la configuration.", file=sys.stderr)
@@ -873,6 +914,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspecte les endpoints HTTP de la centrale et affiche un rapport JSON.",
     )
     parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Tente de détecter automatiquement la centrale Somfy Protexiom sur le réseau local.",
+    )
+    parser.add_argument(
+        "--discover-json",
+        action="store_true",
+        help="Affiche le résultat de --discover au format JSON.",
+    )
+    parser.add_argument(
+        "--discover-timeout",
+        type=float,
+        default=1.5,
+        help="Délai maximal par hôte lors de --discover (secondes).",
+    )
+    parser.add_argument(
+        "--discover-all",
+        action="store_true",
+        help="Forcer le scan complet du sous-réseau /24 même si un nom/MAC Somfy répond.",
+    )
+    parser.add_argument(
         "--notify-webhook",
         action="store_true",
         help="Récupère l'URL webhook ngrok et l'envoie aux destinataires WhatsApp.",
@@ -893,19 +955,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cli(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    require_notifiers = not args.probe
-    require_auth = not (args.probe or args.notify_webhook)
+    is_discover = args.discover or args.discover_json
+    require_notifiers = not (args.probe or is_discover)
+    require_auth = not (args.probe or is_discover or args.notify_webhook)
+    require_host = not is_discover
     try:
         config = Config.from_env(
             args.env_file,
             require_notifiers=require_notifiers,
             require_auth=require_auth,
+            require_host=require_host,
         )
     except ConfigError as exc:
         print(f"Erreur de configuration : {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
-    setup_logging(config.log_level)
+    setup_logging("ERROR" if args.discover_json else config.log_level)
 
     if args.check:
         parts = [f"canaux : {', '.join(config.enabled_channels)}"]
@@ -913,10 +978,27 @@ def cli(argv: list[str] | None = None) -> None:
             parts.append(f"Discord : {config.discord_target_type} {config.discord_target_id}")
         if config.whatsapp_enabled:
             parts.append(f"WhatsApp : {len(config.whatsapp_recipients)} destinataire(s)")
+        mode_label = (
+            "réseau existant" if config.protexiom_connection_mode == "network" else "direct DHCP"
+        )
+        if config.protexiom_host:
+            mode_label += f" ({config.base_url(config.protexiom_host)})"
+        parts.append(f"connexion : {mode_label}")
         auth_label = f"oui ({len(config.protexiom_card)} codes)" if config.has_auth else "non"
         parts.append(f"auth carte : {auth_label}")
         print(f"Configuration valide ({', '.join(parts)}).")
         return
+
+    if is_discover:
+        code = asyncio.run(
+            _run_discover(
+                config,
+                as_json=args.discover_json,
+                timeout=max(0.3, args.discover_timeout),
+                full_scan=args.discover_all,
+            )
+        )
+        raise SystemExit(code)
 
     if args.probe:
         try:

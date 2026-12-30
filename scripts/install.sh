@@ -238,6 +238,183 @@ install_ngrok() {
   return 1
 }
 
+parse_protexiom_endpoint_py() {
+  local raw_endpoint="$1"
+  RAW_ENDPOINT="$raw_endpoint" "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF'
+import os
+import sys
+from protexcord.config import ConfigError, parse_protexiom_endpoint
+
+try:
+    host, port, use_https = parse_protexiom_endpoint(os.environ["RAW_ENDPOINT"])
+except ConfigError as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+
+print(f"{host}\t{port}\t{'true' if use_https else 'false'}")
+PYEOF
+}
+
+check_protexiom_reachable() {
+  local host="$1"
+  local port="$2"
+  local use_https="$3"
+  TARGET_HOST="$host" TARGET_PORT="$port" TARGET_HTTPS="$use_https" \
+    "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF'
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+from protexcord.discovery import is_protexiom_status_payload
+
+host = os.environ["TARGET_HOST"]
+port = int(os.environ["TARGET_PORT"])
+use_https = os.environ["TARGET_HTTPS"] == "true"
+scheme = "https" if use_https else "http"
+default_port = 443 if use_https else 80
+base = f"{scheme}://{host}" if port == default_port else f"{scheme}://{host}:{port}"
+url = f"{base}/status.xml"
+ctx = ssl._create_unverified_context() if use_https else None
+
+try:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=3.0, context=ctx) as resp:
+        if resp.status != 200:
+            raise SystemExit(1)
+        payload = resp.read()
+except (urllib.error.URLError, TimeoutError, OSError):
+    raise SystemExit(1)
+
+if is_protexiom_status_payload(payload) is None:
+    raise SystemExit(2)
+PYEOF
+}
+
+configure_network_alarm_endpoint() {
+  local detected_json=""
+  local detected_count="0"
+  local chosen_endpoint=""
+
+  echo ""
+  info "Recherche automatique de la centrale Somfy Protexiom sur le réseau local..."
+  echo "  (Vérification des noms locaux/.local, des adresses MAC Somfy et du sous-réseau /24)"
+
+  detected_json="$("${INSTALL_DIR}/.venv/bin/protexcord" \
+    --env-file /dev/null --discover-json --discover-timeout 1.5 2>/dev/null || true)"
+
+  if [[ -n "$detected_json" ]]; then
+    detected_count="$(DETECTED_JSON="$detected_json" "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF'
+import json
+import os
+import sys
+
+try:
+    items = json.loads(os.environ["DETECTED_JSON"])
+except json.JSONDecodeError:
+    print(0)
+    raise SystemExit(0)
+
+if not isinstance(items, list) or not items:
+    print(0)
+    raise SystemExit(0)
+
+print(len(items))
+for idx, item in enumerate(items, start=1):
+    meta = []
+    if item.get("hostname"):
+        meta.append(f"hôte : {item['hostname']}")
+    if item.get("vendor") and item.get("mac"):
+        meta.append(f"{item['vendor']} ({item['mac']})")
+    elif item.get("mac"):
+        meta.append(f"MAC : {item['mac']}")
+    if item.get("source"):
+        meta.append(f"source : {item['source']}")
+    zones = ", ".join(item.get("active_zones") or []) or "aucune zone armée"
+    print(f"  {idx}) {item['url']} [{', '.join(meta)} — {zones}]", file=sys.stderr)
+PYEOF
+)"
+  fi
+
+  if [[ "$detected_count" -gt 0 ]]; then
+    echo ""
+    info "${detected_count} centrale(s) Somfy Protexiom détectée(s) !"
+    echo "  0) Saisir manuellement une adresse IP, un nom d'hôte ou un lien"
+    local pick=""
+    while true; do
+      pick="$(prompt_value "Choisissez la centrale (0-${detected_count})" "1")"
+      if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 0 && pick <= detected_count )); then
+        break
+      fi
+      warn "Veuillez saisir un nombre entre 0 et ${detected_count}."
+    done
+
+    if (( pick > 0 )); then
+      chosen_endpoint="$(DETECTED_JSON="$detected_json" PICK="$pick" "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF'
+import json
+import os
+
+items = json.loads(os.environ["DETECTED_JSON"])
+idx = int(os.environ["PICK"]) - 1
+print(items[idx]["url"])
+PYEOF
+)"
+    fi
+  else
+    warn "Aucune centrale détectée automatiquement sur le réseau local."
+    echo "  Astuce : relevez l'IP dans le menu réseau/IP du clavier LCD ou sur votre box/routeur."
+  fi
+
+  if [[ -n "$chosen_endpoint" ]]; then
+    local parsed=""
+    parsed="$(parse_protexiom_endpoint_py "$chosen_endpoint")"
+    IFS=$'\t' read -r PROTEXIOM_HOST PROTEXIOM_PORT PROTEXIOM_USE_HTTPS <<< "$parsed"
+    info "Centrale sélectionnée : ${PROTEXIOM_HOST} (port ${PROTEXIOM_PORT}, HTTPS=${PROTEXIOM_USE_HTTPS})."
+    return 0
+  fi
+
+  while true; do
+    local manual_input=""
+    manual_input="$(prompt_value "Adresse IP, nom d'hôte ou lien de l'interface (ex. 192.168.1.42 ou http://192.168.1.42:8080)")"
+    if [[ -z "$manual_input" ]]; then
+      warn "L'adresse de la centrale est obligatoire en mode réseau existant."
+      continue
+    fi
+    local parsed=""
+    if ! parsed="$(parse_protexiom_endpoint_py "$manual_input")"; then
+      warn "Veuillez saisir une IP, un nom d'hôte ou une URL HTTP(S) valide."
+      continue
+    fi
+    local cand_host="" cand_port="" cand_https=""
+    IFS=$'\t' read -r cand_host cand_port cand_https <<< "$parsed"
+
+    local check_rc=0
+    check_protexiom_reachable "$cand_host" "$cand_port" "$cand_https" || check_rc=$?
+    if [[ "$check_rc" -eq 0 ]]; then
+      info "Connexion à /status.xml vérifiée avec succès sur ${cand_host}."
+    elif [[ "$check_rc" -eq 2 ]]; then
+      warn "L'hôte ${cand_host} répond sur /status.xml, mais le format ne ressemble pas à une Somfy Protexiom."
+      local keep=""
+      keep="$(prompt_value "Conserver cette adresse malgré tout ? (o/n)" "n")"
+      if ! is_yes "$keep"; then
+        continue
+      fi
+    else
+      warn "Impossible de joindre /status.xml sur ${cand_host} (port ${cand_port}) pour l'instant."
+      local keep=""
+      keep="$(prompt_value "Conserver cette adresse malgré tout ? (o/n)" "n")"
+      if ! is_yes "$keep"; then
+        continue
+      fi
+    fi
+
+    PROTEXIOM_HOST="$cand_host"
+    PROTEXIOM_PORT="$cand_port"
+    PROTEXIOM_USE_HTTPS="$cand_https"
+    break
+  done
+}
+
 info "Installation de Protexcord..."
 
 if [[ ! -r /dev/tty && ! -t 0 ]]; then
@@ -245,39 +422,60 @@ if [[ ! -r /dev/tty && ! -t 0 ]]; then
   exit 1
 fi
 
+echo ""
+info "Mode de connexion à la centrale Somfy Protexiom"
+echo "------------------------------------------------------------"
+echo "  1) Connexion directe (câble Ethernet dédié sur ${ETH_IFACE} + serveur DHCP dnsmasq)"
+echo "  2) Via le réseau existant (centrale déjà branchée sur votre box/routeur)"
+
+CONN_CHOICE=""
+while [[ "$CONN_CHOICE" != "1" && "$CONN_CHOICE" != "2" ]]; do
+  CONN_CHOICE="$(prompt_value "Choix du mode de connexion (1/2)" "1")"
+done
+
+PROTEXIOM_CONNECTION_MODE="direct"
+if [[ "$CONN_CHOICE" == "2" ]]; then
+  PROTEXIOM_CONNECTION_MODE="network"
+fi
+
 info "Installation des paquets système requis..."
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq python3 python3-venv python3-pip git dnsmasq iproute2 curl tar
+if [[ "$PROTEXIOM_CONNECTION_MODE" == "direct" ]]; then
+  $SUDO apt-get install -y -qq python3 python3-venv python3-pip git dnsmasq iproute2 curl tar
+else
+  $SUDO apt-get install -y -qq python3 python3-venv python3-pip git iproute2 curl tar
+fi
 
-info "Configuration de l'interface Ethernet directe (${ETH_IFACE} -> ${ETH_IP}/${ETH_PREFIX})..."
-configure_eth_static() {
-  if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
-    local conn_name="protexiom-${ETH_IFACE}"
-    if $SUDO nmcli -t -f NAME connection show | grep -qx "$conn_name"; then
-      $SUDO nmcli connection modify "$conn_name" \
-        connection.interface-name "$ETH_IFACE" \
-        ipv4.method manual \
-        ipv4.addresses "${ETH_IP}/${ETH_PREFIX}" \
-        ipv4.never-default yes \
-        ipv6.method ignore \
-        connection.autoconnect yes
-    else
-      $SUDO nmcli connection add \
-        type ethernet \
-        ifname "$ETH_IFACE" \
-        con-name "$conn_name" \
-        ipv4.method manual \
-        ipv4.addresses "${ETH_IP}/${ETH_PREFIX}" \
-        ipv4.never-default yes \
-        ipv6.method ignore \
-        connection.autoconnect yes
-    fi
-    $SUDO nmcli connection up "$conn_name" >/dev/null 2>&1 || \
-      warn "Impossible d'activer ${conn_name} maintenant (câble non branché ?). Elle s'activera automatiquement au branchement/redémarrage."
-    info "NetworkManager configuré (${conn_name})."
-  elif [[ -f /etc/dhcpcd.conf ]]; then
-    if ! grep -q "# Protexcord start" /etc/dhcpcd.conf; then
-      $SUDO tee -a /etc/dhcpcd.conf >/dev/null <<EOF
+if [[ "$PROTEXIOM_CONNECTION_MODE" == "direct" ]]; then
+  info "Configuration de l'interface Ethernet directe (${ETH_IFACE} -> ${ETH_IP}/${ETH_PREFIX})..."
+  configure_eth_static() {
+    if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
+      local conn_name="protexiom-${ETH_IFACE}"
+      if $SUDO nmcli -t -f NAME connection show | grep -qx "$conn_name"; then
+        $SUDO nmcli connection modify "$conn_name" \
+          connection.interface-name "$ETH_IFACE" \
+          ipv4.method manual \
+          ipv4.addresses "${ETH_IP}/${ETH_PREFIX}" \
+          ipv4.never-default yes \
+          ipv6.method ignore \
+          connection.autoconnect yes
+      else
+        $SUDO nmcli connection add \
+          type ethernet \
+          ifname "$ETH_IFACE" \
+          con-name "$conn_name" \
+          ipv4.method manual \
+          ipv4.addresses "${ETH_IP}/${ETH_PREFIX}" \
+          ipv4.never-default yes \
+          ipv6.method ignore \
+          connection.autoconnect yes
+      fi
+      $SUDO nmcli connection up "$conn_name" >/dev/null 2>&1 || \
+        warn "Impossible d'activer ${conn_name} maintenant (câble non branché ?). Elle s'activera automatiquement au branchement/redémarrage."
+      info "NetworkManager configuré (${conn_name})."
+    elif [[ -f /etc/dhcpcd.conf ]]; then
+      if ! grep -q "# Protexcord start" /etc/dhcpcd.conf; then
+        $SUDO tee -a /etc/dhcpcd.conf >/dev/null <<EOF
 
 # Protexcord start
 interface ${ETH_IFACE}
@@ -285,19 +483,19 @@ static ip_address=${ETH_IP}/${ETH_PREFIX}
 nogateway
 # Protexcord end
 EOF
-      $SUDO systemctl restart dhcpcd 2>/dev/null || \
-        warn "Redémarrage de dhcpcd différé."
+        $SUDO systemctl restart dhcpcd 2>/dev/null || \
+          warn "Redémarrage de dhcpcd différé."
+      fi
+      info "dhcpcd configuré pour ${ETH_IFACE}."
+    else
+      warn "Ni NetworkManager ni dhcpcd détecté. Configurez manuellement ${ETH_IFACE} en ${ETH_IP}/${ETH_PREFIX}."
     fi
-    info "dhcpcd configuré pour ${ETH_IFACE}."
-  else
-    warn "Ni NetworkManager ni dhcpcd détecté. Configurez manuellement ${ETH_IFACE} en ${ETH_IP}/${ETH_PREFIX}."
-  fi
-}
+  }
 
-configure_eth_static
+  configure_eth_static
 
-info "Configuration du serveur DHCP dnsmasq (isolé sur ${ETH_IFACE}, DNS désactivé)..."
-$SUDO tee "$DNSMASQ_CONF" >/dev/null <<EOF
+  info "Configuration du serveur DHCP dnsmasq (isolé sur ${ETH_IFACE}, DNS désactivé)..."
+  $SUDO tee "$DNSMASQ_CONF" >/dev/null <<EOF
 # Généré par Protexcord - DHCP isolé pour Somfy Protexiom
 interface=${ETH_IFACE}
 bind-dynamic
@@ -306,10 +504,18 @@ dhcp-authoritative
 dhcp-range=${DHCP_START},${DHCP_END},255.255.255.0,24h
 dhcp-leasefile=/var/lib/misc/dnsmasq.leases
 EOF
-$SUDO touch /var/lib/misc/dnsmasq.leases
-$SUDO systemctl enable dnsmasq >/dev/null 2>&1 || true
-$SUDO systemctl restart dnsmasq || \
-  warn "dnsmasq n'a pas pu démarrer immédiatement (normal si ${ETH_IFACE} est débranchée)."
+  $SUDO touch /var/lib/misc/dnsmasq.leases
+  $SUDO systemctl enable dnsmasq >/dev/null 2>&1 || true
+  $SUDO systemctl restart dnsmasq || \
+    warn "dnsmasq n'a pas pu démarrer immédiatement (normal si ${ETH_IFACE} est débranchée)."
+else
+  info "Mode réseau existant sélectionné : ${ETH_IFACE} et dnsmasq ne seront pas modifiés."
+  if [[ -f "$DNSMASQ_CONF" ]]; then
+    warn "Ancienne configuration ${DNSMASQ_CONF} détectée : suppression..."
+    $SUDO rm -f "$DNSMASQ_CONF"
+    $SUDO systemctl restart dnsmasq 2>/dev/null || true
+  fi
+fi
 
 if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
   info "Création de l'utilisateur système ${SERVICE_USER}..."
@@ -448,7 +654,30 @@ fi
 
 echo ""
 info "Configuration de la centrale Somfy Protexiom"
-PROTEXIOM_HOST="$(prompt_value "IP fixe de la centrale Protexiom (vide = auto-découverte DHCP)" "")"
+PROTEXIOM_HOST=""
+PROTEXIOM_PORT="80"
+PROTEXIOM_USE_HTTPS="false"
+
+if [[ "$PROTEXIOM_CONNECTION_MODE" == "network" ]]; then
+  configure_network_alarm_endpoint
+else
+  while true; do
+    RAW_PROTEXIOM_HOST="$(prompt_value "IP fixe ou URL de la centrale Protexiom (vide = auto-découverte DHCP)" "")"
+    if [[ -z "$RAW_PROTEXIOM_HOST" ]]; then
+      PROTEXIOM_HOST=""
+      PROTEXIOM_PORT="80"
+      PROTEXIOM_USE_HTTPS="false"
+      break
+    fi
+    PARSED_ENDPOINT=""
+    if PARSED_ENDPOINT="$(parse_protexiom_endpoint_py "$RAW_PROTEXIOM_HOST")"; then
+      IFS=$'\t' read -r PROTEXIOM_HOST PROTEXIOM_PORT PROTEXIOM_USE_HTTPS <<< "$PARSED_ENDPOINT"
+      break
+    fi
+    warn "Adresse invalide. Laissez vide pour l'auto-découverte DHCP ou saisissez une IP/URL valide."
+  done
+fi
+
 POLL_INTERVAL="$(prompt_value "Intervalle de scrutation en secondes" "5")"
 if [[ ! "$POLL_INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   warn "Valeur invalide, utilisation de 5 secondes."
@@ -498,9 +727,10 @@ NGROK_CHECK_INTERVAL=15
 WHATSAPP_WEBHOOK_PUBLIC_URL=
 WHATSAPP_WEBHOOK_STATE_FILE=/var/lib/protexcord/ngrok_state.json
 
+PROTEXIOM_CONNECTION_MODE=${PROTEXIOM_CONNECTION_MODE}
 PROTEXIOM_HOST=${PROTEXIOM_HOST}
-PROTEXIOM_PORT=80
-PROTEXIOM_USE_HTTPS=false
+PROTEXIOM_PORT=${PROTEXIOM_PORT}
+PROTEXIOM_USE_HTTPS=${PROTEXIOM_USE_HTTPS}
 DHCP_LEASES_FILE=/var/lib/misc/dnsmasq.leases
 POLL_INTERVAL=${POLL_INTERVAL}
 REQUEST_TIMEOUT=5
@@ -595,6 +825,7 @@ if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
   echo "  Logs ngrok      : sudo journalctl -u ${NGROK_SERVICE_NAME} -f"
   echo "  Envoyer webhook : sudo -u ${SERVICE_USER} ${INSTALL_DIR}/.venv/bin/protexcord --env-file ${ENV_FILE} --notify-webhook"
 fi
+echo "  Auto-détection  : sudo ${INSTALL_DIR}/.venv/bin/protexcord --discover"
 echo "  Diagnostic IP   : sudo ${INSTALL_DIR}/.venv/bin/protexcord --probe"
 echo "  Configuration   : sudo nano ${ENV_FILE}"
 echo "  Redémarrage     : sudo systemctl restart ${SERVICE_NAME}"

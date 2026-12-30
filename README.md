@@ -4,8 +4,9 @@ Passerelle légère et autonome entre une centrale d'alarme **Somfy Protexiom** 
 
 ## Fonctionnalités
 
-- **Branchement direct Ethernet** : configure automatiquement `eth0` en IP statique (`192.168.50.1/24`) avec un serveur DHCP `dnsmasq` isolé (sans DNS, n'interfère pas avec votre accès internet).
-- **Auto-découverte** de l'adresse IP de la centrale via le bail DHCP (`/var/lib/misc/dnsmasq.leases`).
+- **Deux modes de connexion** :
+  - **Connexion directe** : configure automatiquement `eth0` en IP statique (`192.168.50.1/24`) avec un serveur DHCP `dnsmasq` isolé (sans DNS, n'interfère pas avec votre accès internet) et auto-découverte via le bail DHCP (`/var/lib/misc/dnsmasq.leases`).
+  - **Via le réseau existant** : se connecte à une centrale déjà branchée sur votre box/routeur (sans modifier `eth0` ni installer `dnsmasq`), avec **auto-détection** sur le LAN (`--discover` : noms locaux/`.local`, préfixes MAC Somfy dans le cache ARP, puis scan `/24` sur `/status.xml`) et repli sur la saisie directe d'une **IP**, d'un **nom d'hôte** ou d'un **lien HTTP(S)**.
 - **Surveillance complète et capteurs détaillés** : interroge `status.xml` (zones A/B/C, défauts globaux) et la liste détaillée des périphériques (`/fr/u_plistelmt.htm` / `/fr/u_listelmt.htm`) grâce à la carte d'accès matricielle pour identifier les **batteries faibles** et les **capteurs déclenchés**.
 - **Multi-canal modulaire** : **Discord** (salon ou DM, embeds colorés), **WhatsApp via Twilio** (un ou plusieurs destinataires), ou **les deux simultanément** sans blocage mutuel.
 - **Commandes interactives** (réservées aux cibles/numéros autorisés) : `!status`, `!capteurs`, `!piles`, `!armer [A|B|C|ABC]`, `!desarmer [A|B|C|ABC]`, `!silence [<durée>|stop]` (met en pause les alertes non critiques et désarme temporairement avant de réactiver si l'alarme était armée), `!notif [<type> <on/off>]`, `!cycle [<heures>]`, `!ping` (alias `!test`, test complet de bout en bout), `!infos`, `!webhook`, `!aide` (alias `!help`). Sur WhatsApp, le préfixe `!` est optionnel.
@@ -36,10 +37,14 @@ curl -fsSL https://raw.githubusercontent.com/Cava3/Protexcord/main/scripts/insta
 ```
 
 Pendant l'installation, le script vous demandera :
-1. Le ou les **canaux de notification** : Discord uniquement, WhatsApp (Twilio + ngrok) uniquement, ou les deux.
-2. Si **Discord** est activé : token du bot, type de cible (`channel` ou `user`), ID numérique.
-3. Si **WhatsApp** est activé : `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, numéro expéditeur (`TWILIO_WHATSAPP_FROM`), destinataires E.164 (`WHATSAPP_RECIPIENTS`), `TWILIO_CONTENT_SID` optionnel, `authtoken` ngrok et domaine statique ngrok optionnel.
-4. **Centrale Somfy Protexiom** : IP fixe optionnelle (laissez vide pour l'auto-découverte DHCP), intervalle de scrutation, **mot de passe utilisateur** et **carte d'accès matricielle obligatoire** (30 codes `A1`–`F5` à 4 chiffres, saisie guidée ligne par ligne, import JSON ou collage direct), ainsi que l'intervalle du test cyclique (24h par défaut).
+1. Le **mode de connexion** à la centrale : **Connexion directe** (Ethernet dédié sur `eth0` + serveur DHCP `dnsmasq`) ou **Via le réseau existant** (centrale déjà branchée sur votre box/routeur).
+2. Le ou les **canaux de notification** : Discord uniquement, WhatsApp (Twilio + ngrok) uniquement, ou les deux.
+3. Si **Discord** est activé : token du bot, type de cible (`channel` ou `user`), ID numérique.
+4. Si **WhatsApp** est activé : `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, numéro expéditeur (`TWILIO_WHATSAPP_FROM`), destinataires E.164 (`WHATSAPP_RECIPIENTS`), `TWILIO_CONTENT_SID` optionnel, `authtoken` ngrok et domaine statique ngrok optionnel.
+5. **Centrale Somfy Protexiom** :
+   - En mode **direct** : IP fixe/URL optionnelle (laissez vide pour l'auto-découverte DHCP).
+   - En mode **réseau existant** : détection automatique sur le réseau local, puis choix d'une centrale détectée ou saisie directe d'une IP / nom d'hôte / lien de l'interface.
+   - Puis intervalle de scrutation, **mot de passe utilisateur**, **carte d'accès matricielle obligatoire** (30 codes `A1`–`F5` à 4 chiffres, saisie guidée ligne par ligne, import JSON ou collage direct) et intervalle du test cyclique (24h par défaut).
 
 Si WhatsApp est activé, l'installeur installe aussi `ngrok`, configure le service `protexcord-ngrok`, démarre le tunnel et **envoie automatiquement l'URL HTTPS du webhook au destinataire WhatsApp** (puis l'affiche dans le terminal).
 
@@ -75,6 +80,9 @@ sudo -u protexcord /opt/protexcord/.venv/bin/protexcord --env-file /etc/protexco
 # Redémarrer après modification de la configuration
 sudo nano /etc/protexcord/protexcord.env
 sudo systemctl restart protexcord
+
+# Auto-détecter une centrale sur le réseau local
+sudo /opt/protexcord/.venv/bin/protexcord --discover
 
 # Tester la connexion à la centrale (diagnostic)
 sudo /opt/protexcord/.venv/bin/protexcord --probe

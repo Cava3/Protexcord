@@ -8,8 +8,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 TargetType = Literal["channel", "user"]
+ConnectionMode = Literal["direct", "network"]
 
 CARD_ROWS: tuple[str, ...] = ("A", "B", "C", "D", "E", "F")
 CARD_COLS: tuple[str, ...] = ("1", "2", "3", "4", "5")
@@ -83,6 +85,80 @@ def parse_whatsapp_recipients(raw: str) -> tuple[str, ...]:
         if normalized not in seen:
             seen.append(normalized)
     return tuple(seen)
+
+
+def _parse_protexiom_host_spec(raw: str) -> tuple[str, int | None, bool | None]:
+    """Extrait ``(host, port, use_https)`` depuis une IP, un nom d'hôte ou une URL HTTP(S)."""
+    value = raw.strip()
+    if not value:
+        raise ConfigError("Adresse Protexiom vide.")
+
+    explicit_scheme: bool | None = None
+    to_parse = value
+    if "://" in value:
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            raise ConfigError(
+                f"Schéma d'URL Protexiom non supporté ({scheme!r}) : utilisez http:// ou https://."
+            )
+        explicit_scheme = scheme == "https"
+    else:
+        to_parse = f"http://{value}"
+        parsed = urlsplit(to_parse)
+
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ConfigError(
+            f"Adresse ou lien Protexiom invalide (reçu : {raw!r}). "
+            "Exemples valides : 192.168.1.42, protexiom.local, http://192.168.1.42:8080/."
+        )
+    if any(ch.isspace() for ch in host):
+        raise ConfigError(f"Adresse ou lien Protexiom invalide (espaces interdits) : {raw!r}.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"Port invalide dans l'adresse Protexiom : {raw!r}.") from exc
+
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigError(f"Port Protexiom hors plage (1..65535) : {port}.")
+
+    return host, port, explicit_scheme
+
+
+def parse_protexiom_endpoint(
+    raw: str,
+    *,
+    default_port: int | None = None,
+    default_use_https: bool = False,
+) -> tuple[str, int, bool]:
+    """Normalise une IP, un nom d'hôte ou une URL complète en ``(host, port, use_https)``."""
+    host, parsed_port, parsed_https = _parse_protexiom_host_spec(raw)
+    use_https = default_use_https if parsed_https is None else parsed_https
+    if parsed_port is not None:
+        port = parsed_port
+    elif default_port is not None:
+        port = default_port
+    else:
+        port = 443 if use_https else 80
+    if not (1 <= port <= 65535):
+        raise ConfigError(f"PROTEXIOM_PORT doit être <= 65535 (reçu : {port}).")
+    return host, port, use_https
+
+
+def _parse_connection_mode(raw: str | None) -> ConnectionMode:
+    value = (raw or "").strip().lower()
+    if not value:
+        return "direct"
+    if value in {"direct", "dhcp"}:
+        return "direct"
+    if value in {"network", "lan", "existing", "reseau"}:
+        return "network"
+    raise ConfigError(
+        "PROTEXIOM_CONNECTION_MODE doit valoir 'direct' ou 'network' "
+        f"(reçu : {raw!r})."
+    )
 
 
 def _normalize_webhook_path(raw: str) -> str:
@@ -188,6 +264,7 @@ class Config:
     whatsapp_webhook_public_url: str | None = None
     whatsapp_webhook_state_file: Path = Path("/var/lib/protexcord/ngrok_state.json")
 
+    protexiom_connection_mode: ConnectionMode = "direct"
     protexiom_host: str | None = None
     protexiom_port: int = 80
     protexiom_use_https: bool = False
@@ -238,11 +315,13 @@ class Config:
         require_discord: bool | None = None,
         require_notifiers: bool = True,
         require_auth: bool = True,
+        require_host: bool | None = None,
     ) -> Config:
         if env_file is not None:
             load_env_file(env_file)
 
         enforce_notifiers = require_notifiers if require_discord is None else require_discord
+        enforce_host = require_auth if require_host is None else require_host
 
         # --- WhatsApp / Twilio ---
         whatsapp_enabled = _parse_bool(os.environ.get("WHATSAPP_ENABLED"), default=False)
@@ -348,12 +427,35 @@ class Config:
             )
 
         # --- Protexiom ---
-        host = os.environ.get("PROTEXIOM_HOST", "").strip() or None
-        port = _parse_int("PROTEXIOM_PORT", os.environ.get("PROTEXIOM_PORT"), 80, minimum=1)
-        if port > 65535:
-            raise ConfigError(f"PROTEXIOM_PORT doit être <= 65535 (reçu : {port}).")
+        connection_mode = _parse_connection_mode(os.environ.get("PROTEXIOM_CONNECTION_MODE"))
+        raw_host = os.environ.get("PROTEXIOM_HOST", "").strip()
+        raw_port = os.environ.get("PROTEXIOM_PORT")
+        raw_use_https = os.environ.get("PROTEXIOM_USE_HTTPS")
 
-        use_https = _parse_bool(os.environ.get("PROTEXIOM_USE_HTTPS"), default=False)
+        use_https_env = _parse_bool(raw_use_https, default=False)
+        port_env: int | None = None
+        if raw_port is not None and raw_port.strip() != "":
+            port_env = _parse_int("PROTEXIOM_PORT", raw_port, 80, minimum=1)
+            if port_env > 65535:
+                raise ConfigError(f"PROTEXIOM_PORT doit être <= 65535 (reçu : {port_env}).")
+
+        if raw_host:
+            host, port, use_https = parse_protexiom_endpoint(
+                raw_host,
+                default_port=port_env,
+                default_use_https=use_https_env,
+            )
+        else:
+            host = None
+            use_https = use_https_env
+            port = port_env if port_env is not None else (443 if use_https else 80)
+
+        if enforce_host and connection_mode == "network" and not host:
+            raise ConfigError(
+                "PROTEXIOM_HOST est obligatoire en mode réseau existant "
+                "(PROTEXIOM_CONNECTION_MODE=network)."
+            )
+
         leases_file = Path(
             os.environ.get("DHCP_LEASES_FILE", "/var/lib/misc/dnsmasq.leases").strip()
             or "/var/lib/misc/dnsmasq.leases"
@@ -425,6 +527,7 @@ class Config:
             ngrok_check_interval=ngrok_check_interval,
             whatsapp_webhook_public_url=webhook_public_url,
             whatsapp_webhook_state_file=webhook_state_file,
+            protexiom_connection_mode=connection_mode,
             protexiom_host=host,
             protexiom_port=port,
             protexiom_use_https=use_https,
