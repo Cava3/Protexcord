@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
 import discord
+from discord import app_commands
 
 from protexcord.commands import CommandContext, handle_command
 from protexcord.config import Config
 from protexcord.formatting import SEVERITY_EMOJI, active_sensor_sections, truncate_message
-from protexcord.notifications import NotificationPreferences
+from protexcord.notifications import (
+    NOTIFICATION_META,
+    NotificationPreferences,
+    NotificationType,
+)
 from protexcord.notifiers.base import (
     CommandActionCallback,
     SnapshotProvider,
@@ -132,6 +138,15 @@ class ProtexcordBot(discord.Client):
         self._target: discord.abc.Messageable | None = None
         self._ready_once = False
         self._ready_event = asyncio.Event()
+        self.tree = app_commands.CommandTree(self)
+        self._register_slash_commands()
+
+    async def setup_hook(self) -> None:
+        try:
+            synced = await self.tree.sync()
+            logger.info("Commandes slash Discord synchronisées (%d).", len(synced))
+        except discord.DiscordException as exc:
+            logger.warning("Échec de synchronisation des commandes slash Discord : %s", exc)
 
     async def wait_until_initialized(self, timeout: float = 15.0) -> bool:
         try:
@@ -232,19 +247,174 @@ class ProtexcordBot(discord.Client):
             message.channel, discord.DMChannel
         )
 
-    async def on_message(self, message: discord.Message) -> None:
-        if not self._is_authorized_message(message):
-            return
+    def _is_authorized_interaction(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.bot:
+            return False
+        if self.config.discord_target_type == "channel":
+            return interaction.channel_id == self.config.discord_target_id
+        return (
+            interaction.user.id == self.config.discord_target_id
+            and interaction.guild_id is None
+        )
+
+    def _build_command_context(self, *, prefix: str) -> CommandContext:
         _, online, _ = self._get_snapshot()
         webhook_url = self._get_webhook_url() if self._get_webhook_url is not None else None
-        ctx = CommandContext(
+        latency_ms = round(self.latency * 1000) if math.isfinite(self.latency) else None
+        return CommandContext(
             source="Discord",
-            latency_ms=round(self.latency * 1000),
+            latency_ms=latency_ms,
             webhook_url=webhook_url,
             online=online,
             notif_prefs=self._notif_prefs,
-            prefix="!",
+            prefix=prefix,
         )
+
+    async def _execute_slash_command(
+        self, interaction: discord.Interaction, raw_command: str
+    ) -> None:
+        if not self._is_authorized_interaction(interaction):
+            await interaction.response.send_message(
+                "⛔ Commande non autorisée ici.", ephemeral=True
+            )
+            return
+        ctx = self._build_command_context(prefix="/")
+        result = handle_command(raw_command, ctx, allow_without_prefix=True)
+        if result is None:
+            await interaction.response.send_message("⚠️ Commande inconnue.", ephemeral=True)
+            return
+        if result.kind == "status":
+            status, online, last_error = self._get_snapshot()
+            embed = build_status_embed(status, online, last_error)
+            await interaction.response.send_message(embed=embed)
+            return
+        if result.kind == "text":
+            if result.text:
+                await interaction.response.send_message(truncate_message(result.text, limit=1900))
+            return
+        if self._action_handler is not None:
+            await interaction.response.defer()
+            reply = await self._action_handler(result, ctx)
+            await interaction.followup.send(truncate_message(reply, limit=1900))
+        elif result.text:
+            await interaction.response.send_message(truncate_message(result.text, limit=1900))
+        else:
+            await interaction.response.send_message(
+                "⚠️ Cette commande n'est pas disponible actuellement.", ephemeral=True
+            )
+
+    def _register_slash_commands(self) -> None:
+        notif_choices = [
+            app_commands.Choice(name="Toutes les notifications", value="tout"),
+            *[
+                app_commands.Choice(name=NOTIFICATION_META[nt][0], value=nt.value)
+                for nt in NotificationType
+            ],
+        ]
+        toggle_choices = [
+            app_commands.Choice(name="Activé (on)", value="on"),
+            app_commands.Choice(name="Désactivé (off)", value="off"),
+        ]
+        zone_choices = [
+            app_commands.Choice(name="Toutes (ABC)", value="ABC"),
+            app_commands.Choice(name="Zone A", value="A"),
+            app_commands.Choice(name="Zone B", value="B"),
+            app_commands.Choice(name="Zone C", value="C"),
+            app_commands.Choice(name="Zones AB", value="AB"),
+            app_commands.Choice(name="Zones AC", value="AC"),
+            app_commands.Choice(name="Zones BC", value="BC"),
+        ]
+
+        @self.tree.command(name="status", description="État complet de la centrale Protexiom")
+        async def cmd_status(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "status")
+
+        @self.tree.command(name="capteurs", description="Liste détaillée de tous les capteurs")
+        async def cmd_capteurs(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "capteurs")
+
+        @self.tree.command(name="piles", description="Capteurs ayant une batterie faible")
+        async def cmd_piles(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "piles")
+
+        @self.tree.command(name="armer", description="Armer toutes les zones ou celles indiquées")
+        @app_commands.describe(zones="Zone(s) à armer (vide = toutes)")
+        @app_commands.choices(zones=zone_choices)
+        async def cmd_armer(
+            interaction: discord.Interaction, zones: str | None = None
+        ) -> None:
+            raw = f"armer {zones}" if zones else "armer"
+            await self._execute_slash_command(interaction, raw)
+
+        @self.tree.command(
+            name="desarmer", description="Désarmer toutes les zones ou celles indiquées"
+        )
+        @app_commands.describe(zones="Zone(s) à désarmer (vide = toutes)")
+        @app_commands.choices(zones=zone_choices)
+        async def cmd_desarmer(
+            interaction: discord.Interaction, zones: str | None = None
+        ) -> None:
+            raw = f"desarmer {zones}" if zones else "desarmer"
+            await self._execute_slash_command(interaction, raw)
+
+        @self.tree.command(
+            name="silence", description="Pause des alertes et désarmement temporaire"
+        )
+        @app_commands.describe(duree="Durée (ex. 30m, 1h, 1h30) ou 'stop' pour annuler")
+        async def cmd_silence(
+            interaction: discord.Interaction, duree: str | None = None
+        ) -> None:
+            raw = f"silence {duree}" if duree else "silence"
+            await self._execute_slash_command(interaction, raw)
+
+        @self.tree.command(name="notif", description="Afficher ou régler les notifications")
+        @app_commands.describe(type="Catégorie de notification", etat="Activer ou désactiver")
+        @app_commands.choices(type=notif_choices, etat=toggle_choices)
+        async def cmd_notif(
+            interaction: discord.Interaction,
+            type: str | None = None,
+            etat: str | None = None,
+        ) -> None:
+            if type and etat:
+                raw = f"notif {type} {etat}"
+            elif type:
+                raw = f"notif {type}"
+            else:
+                raw = "notif"
+            await self._execute_slash_command(interaction, raw)
+
+        @self.tree.command(
+            name="cycle", description="Afficher ou régler le test cyclique (0 = désactivé)"
+        )
+        @app_commands.describe(heures="Intervalle en heures (0 pour désactiver)")
+        async def cmd_cycle(
+            interaction: discord.Interaction, heures: str | None = None
+        ) -> None:
+            raw = f"cycle {heures}" if heures is not None else "cycle"
+            await self._execute_slash_command(interaction, raw)
+
+        @self.tree.command(name="ping", description="Test complet de bout en bout")
+        async def cmd_ping(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "ping")
+
+        @self.tree.command(
+            name="infos", description="État système du Raspberry Pi et de Protexcord"
+        )
+        async def cmd_infos(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "infos")
+
+        @self.tree.command(name="webhook", description="Afficher l'URL webhook Twilio actuelle")
+        async def cmd_webhook(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "webhook")
+
+        @self.tree.command(name="aide", description="Afficher la liste des commandes")
+        async def cmd_aide(interaction: discord.Interaction) -> None:
+            await self._execute_slash_command(interaction, "aide")
+
+    async def on_message(self, message: discord.Message) -> None:
+        if not self._is_authorized_message(message):
+            return
+        ctx = self._build_command_context(prefix="!")
         result = handle_command(message.content, ctx, allow_without_prefix=False)
         if result is None:
             return
