@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
@@ -24,10 +25,29 @@ logger = logging.getLogger(__name__)
 _ZONE_ON_VALUES = {"on", "1", "true", "active", "armed"}
 _ZONE_OFF_VALUES = {"off", "0", "false", "inactive", "disarmed"}
 _FAULT_OK_VALUES = {"ok", "0", "none", "false"}
-_FAULT_NOK_VALUES = {"nok", "ko", "1", "true", "fault", "alarm", "err", "error"}
+_FAULT_NOK_VALUES = {
+    "nok",
+    "nok_int",  # intrusion
+    "nok_dom",  # défaut domestique
+    "ko",
+    "1",
+    "true",
+    "fault",
+    "alarm",
+    "err",
+    "error",
+}
 
 # Regex tolérantes pour repérer une coordonnée de carte (A1..F5) dans login.htm
 _CARD_COORD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Firmware Somfy 2013 (6 langues confirmées : fr, gb, nl, it, de, sp)
+    re.compile(
+        r"(?:code\s+d['’]authentification|authentication\s+code|"
+        r"authenticiteitcode|codice\s+di\s+autenticazione|"
+        r"authentifizierungscode|c[oó]digo\s+de\s+autenticaci[oó]n)"
+        r"\s*(?:<[^>]+>\s*)*\b([A-F][1-5])\b",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"(?:code|cl[eé]|key|carte|authentification)[^A-F0-9]{0,30}\b([A-F][1-5])\b",
         re.IGNORECASE,
@@ -50,17 +70,26 @@ _LOGIN_ERROR_RE = re.compile(
 _LOGIN_FORM_KEY_RE = re.compile(r'<input[^>]+name=["\']key["\']', re.IGNORECASE)
 _BUTTON_NAME_RE = re.compile(r'name=["\'](btn_zone_(?:on|off)_[A-C]+)["\']', re.IGNORECASE)
 
+_INPUT_TAG_RE = re.compile(r"<input\b([^>]*)>", re.IGNORECASE)
+_ATTR_RE = re.compile(r"""([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>/]+))""")
+
 # Extraction des tableaux JS de u_plistelmt.htm / u_listelmt.htm
-_JS_ELEMENT_FIELD_RE = re.compile(
-    r"(?:var\s+)?(elt_id|elt_name|elt_pile|elt_onde|elt_porte|elt_maison)"
-    r"\s*(?:\[\s*(\d+)\s*\]\s*=\s*|\s*=\s*new\s+Array\s*\()(.*?)(?:;|\))",
-    re.IGNORECASE | re.DOTALL,
+_JS_ELEMENT_NAMES = (
+    "elt_id|elt_code|elt_name|elt_pile|elt_onde|elt_porte|elt_maison|elt_as|elt_zone"
+)
+_JS_ARRAY_START_RE = re.compile(
+    rf"(?:var\s+)?({_JS_ELEMENT_NAMES})\s*=\s*(?:new\s+Array\s*\(|(\[))",
+    re.IGNORECASE,
+)
+_JS_INDEXED_RE = re.compile(
+    rf"(?:var\s+)?({_JS_ELEMENT_NAMES})\s*\[\s*(\d+)\s*\]\s*=\s*(['\"])((?:\\.|(?!\3).)*)\3",
+    re.IGNORECASE,
 )
 _JS_QUOTED_STRING_RE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 _LOGIN_PATHS: tuple[str, ...] = ("/fr/login.htm", "/login.htm")
-_LOGOUT_PATHS: tuple[str, ...] = ("/fr/logout.htm", "/logout.htm")
+_LOGOUT_PATHS: tuple[str, ...] = ("/logout.htm", "/fr/logout.htm")
 _ELEMENTS_PATHS: tuple[str, ...] = ("/fr/u_plistelmt.htm", "/fr/u_listelmt.htm")
 _PILOTAGE_PATHS: tuple[str, ...] = ("/fr/u_pilotage.htm", "/fr/mu_pilotage.htm")
 
@@ -161,8 +190,11 @@ def parse_status_xml(payload: bytes | str, host: str = "") -> AlarmStatus:
             else:
                 logger.debug("Valeur de défaut inconnue : %s=%r", tag, value)
 
-    if not zones and not faults and not raw_fields:
-        raise ProtexiomError("status.xml ne contient aucun champ exploitable.")
+    if not zones and not faults:
+        raise ProtexiomError(
+            "status.xml ne contient aucune valeur de zone ou de défaut exploitable "
+            "(réponse vide ou session requise)."
+        )
 
     return AlarmStatus(
         zones=zones,
@@ -198,35 +230,83 @@ def _clean_text(raw: str) -> str:
     return re.sub(r"\s+", " ", unescaped).strip()
 
 
-def _parse_elements_js(html: str) -> list[ElementStatus]:
-    """Parse les tableaux JS `elt_name` / `elt_pile` / `elt_onde` / `elt_porte` / `elt_maison`."""
-    indexed: dict[int, dict[str, str]] = {}
-    for match in _JS_ELEMENT_FIELD_RE.finditer(html):
-        field_name = match.group(1).lower()
-        index_str = match.group(2)
-        rhs = match.group(3)
-        values = [_clean_text(m.group(2)) for m in _JS_QUOTED_STRING_RE.finditer(rhs)]
-        if not values:
+def _extract_input_values(html: str) -> dict[str, str]:
+    """Extrait les attributs ``name -> value`` des balises ``<input>`` HTML."""
+    values: dict[str, str] = {}
+    for match in _INPUT_TAG_RE.finditer(html):
+        attrs = {
+            m.group(1).lower(): (
+                m.group(2)
+                if m.group(2) is not None
+                else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+            )
+            for m in _ATTR_RE.finditer(match.group(1))
+        }
+        name = attrs.get("name", "").strip()
+        if name:
+            values[name.lower()] = html_lib.unescape(attrs.get("value", ""))
+    return values
+
+
+def _read_js_delimited_body(text: str, start: int, closer: str) -> str:
+    """Lit un tableau JS jusqu'au délimiteur fermant en ignorant les chaînes quotées."""
+    quote: str | None = None
+    escaped = False
+    for pos in range(start, len(text)):
+        ch = text[pos]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
             continue
-        if index_str is not None:
-            idx = int(index_str)
-            indexed.setdefault(idx, {})[field_name] = values[0]
-        else:
-            for idx, val in enumerate(values):
-                indexed.setdefault(idx, {})[field_name] = val
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == closer:
+            return text[start:pos]
+    return ""
+
+
+def _parse_elements_js(html: str) -> list[ElementStatus]:
+    """Parse les tableaux JS de u_plistelmt.htm / u_listelmt.htm (littéraux [...] ou Array)."""
+    indexed: dict[int, dict[str, str]] = {}
+
+    for match in _JS_INDEXED_RE.finditer(html):
+        field_name = match.group(1).lower()
+        idx = int(match.group(2))
+        indexed.setdefault(idx, {})[field_name] = _clean_text(match.group(4))
+
+    for match in _JS_ARRAY_START_RE.finditer(html):
+        field_name = match.group(1).lower()
+        closer = "]" if match.group(2) == "[" else ")"
+        body = _read_js_delimited_body(html, match.end(), closer)
+        if not body:
+            continue
+        for idx, qm in enumerate(_JS_QUOTED_STRING_RE.finditer(body)):
+            indexed.setdefault(idx, {})[field_name] = _clean_text(qm.group(2))
 
     elements: list[ElementStatus] = []
     for idx in sorted(indexed):
         entry = indexed[idx]
         name = entry.get("elt_name", "").strip()
+        zone = entry.get("elt_zone", "").strip()
+        raw_code = entry.get("elt_code", "").strip() or entry.get("elt_id", "").strip()
         if not name:
-            continue
+            # Certains périphériques SYS en défaut n'ont pas de nom dans le firmware 2013.
+            if zone and raw_code:
+                name = f"Élément {zone} ({raw_code})"
+            elif raw_code:
+                name = f"Élément {raw_code}"
+            else:
+                continue
+
         pile = entry.get("elt_pile", "").lower()
         onde = entry.get("elt_onde", "").lower()
         porte = entry.get("elt_porte", "").lower()
         maison = entry.get("elt_maison", "").lower()
-        raw_id = entry.get("elt_id", "").strip()
-        element_id = raw_id or f"elt_{idx}"
+        box = entry.get("elt_as", "").lower()
         elements.append(
             ElementStatus(
                 name=name,
@@ -234,9 +314,13 @@ def _parse_elements_js(html: str) -> list[ElementStatus]:
                 radio_fault=("comnok" in onde or "ondenok" in onde or "ko" in onde),
                 door_open=("doornok" in porte or "portenok" in porte or "ouvert" in porte),
                 tamper_or_alarm=(
-                    "housenok" in maison or "maisonnok" in maison or "alarme" in maison
+                    "housenok" in maison
+                    or "maisonnok" in maison
+                    or "nok" in maison
+                    or "alarme" in maison
                 ),
-                element_id=element_id,
+                element_id=raw_code or f"elt_{idx}",
+                box_fault=("boxnok" in box or "nok" in box),
             )
         )
     return elements
@@ -375,6 +459,11 @@ def _resolve_zone_buttons(zones: tuple[str, ...], *, arm: bool, page_html: str) 
     ]
     if individual:
         return individual
+    if not arm and zones != ("A", "B", "C"):
+        raise ProtexiomError(
+            f"Désarmement partiel ({', '.join(zones)}) non supporté par ce firmware "
+            "(seul btn_zone_off_ABC est disponible)."
+        )
     return [combined]
 
 
@@ -427,21 +516,56 @@ class ProtexiomClient:
             raise ProtexiomError("La session HTTP n'est pas initialisée.")
         return self._session
 
+    async def _get_status_raw(
+        self, session: aiohttp.ClientSession, base: str, host: str
+    ) -> tuple[AlarmStatus | None, bool]:
+        """Tente GET /status.xml ; retourne ``(status, auth_required)``."""
+        url = f"{base}/status.xml"
+        async with session.get(
+            url, headers={"Cache-Control": "no-cache"}, allow_redirects=False
+        ) as resp:
+            if resp.status in (301, 302, 303):
+                loc = resp.headers.get("Location", "").lower()
+                if "default.htm" in loc or "login.htm" in loc:
+                    return None, True
+                raise ProtexiomError(
+                    f"Redirection inattendue HTTP {resp.status} sur {url} -> {loc!r}"
+                )
+            if resp.status != 200:
+                raise ProtexiomError(f"HTTP {resp.status} sur {url}")
+            payload = await resp.read()
+        return parse_status_xml(payload, host=host), False
+
     async def fetch_status(self) -> AlarmStatus:
-        """Interroge GET /status.xml et retourne un AlarmStatus."""
+        """Interroge /status.xml (direct si ouvert, sinon via session sid)."""
         session = self._require_session()
         host = self.resolve_host()
-        url = f"{self.config.base_url(host)}/status.xml"
+        base = self.config.base_url(host)
         try:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    raise ProtexiomError(f"HTTP {resp.status} sur {url}")
-                payload = await resp.read()
+            status, auth_required = await self._get_status_raw(session, base, host)
         except aiohttp.ClientError as exc:
-            raise ProtexiomError(f"Impossible de joindre {url} : {exc}") from exc
+            raise ProtexiomError(f"Impossible de joindre {base}/status.xml : {exc}") from exc
         except TimeoutError as exc:
-            raise ProtexiomError(f"Délai dépassé sur {url}") from exc
-        return parse_status_xml(payload, host=host)
+            raise ProtexiomError(f"Délai dépassé sur {base}/status.xml") from exc
+
+        if not auth_required and status is not None:
+            return status
+
+        async with self._authenticated_session() as (auth_session, auth_base):
+            status, still_auth = await self._get_status_raw(auth_session, auth_base, host)
+            if still_auth or status is None:
+                raise ProtexiomError("Accès à /status.xml refusé même après authentification.")
+            return status
+
+    async def fetch_status_and_elements(self) -> tuple[AlarmStatus, list[ElementStatus]]:
+        """Lit ``/status.xml`` et la liste des capteurs en une seule session ``sid``."""
+        host = self.resolve_host()
+        async with self._authenticated_session() as (auth_session, auth_base):
+            status, still_auth = await self._get_status_raw(auth_session, auth_base, host)
+            if still_auth or status is None:
+                raise ProtexiomError("Accès à /status.xml refusé même après authentification.")
+            _, html_body = await self._first_ok_get(auth_session, auth_base, _ELEMENTS_PATHS)
+        return status, parse_elements_html(html_body)
 
     async def probe(self) -> dict[str, object]:
         """Diagnostic non destructif : inspecte les principaux endpoints locaux."""
@@ -450,6 +574,7 @@ class ProtexiomClient:
         base = self.config.base_url(host)
         endpoints = [
             "/status.xml",
+            "/default.htm",
             "/fr/login.htm",
             "/login.htm",
             "/fr/u_plistelmt.htm",
@@ -462,12 +587,14 @@ class ProtexiomClient:
         for path in endpoints:
             url = f"{base}{path}"
             try:
-                async with session.get(url) as resp:
+                async with session.get(url, allow_redirects=False) as resp:
                     body = await resp.read()
                     text = decode_protexiom_bytes(body)
                     entry: dict[str, object] = {
                         "status": resp.status,
+                        "location": resp.headers.get("Location"),
                         "content_type": resp.headers.get("Content-Type", ""),
+                        "content_encoding": resp.headers.get("Content-Encoding", ""),
                         "length": len(body),
                         "preview": text[:400],
                     }
@@ -537,24 +664,63 @@ class ProtexiomClient:
                         f"Code manquant dans la carte d'accès pour la coordonnée {coord}."
                     )
 
+                login_inputs = _extract_input_values(login_html)
                 form_data = {
                     "login": "u",
                     "password": self.config.protexiom_password or "",
                     "key": card_code,
-                    "btn_login": "OK",
+                    "btn_login": login_inputs.get("btn_login") or "Connexion",
                 }
-                async with auth_session.post(f"{base}{login_path}", data=form_data) as resp:
-                    if resp.status != 200:
+                login_url = f"{base}{login_path}"
+                post_headers = {"Referer": login_url, "Origin": base}
+                async with auth_session.post(
+                    login_url,
+                    data=form_data,
+                    headers=post_headers,
+                    allow_redirects=False,
+                ) as resp:
+                    if resp.status in (301, 302, 303):
+                        location = resp.headers.get("Location", "")
+                        if "error.htm" in location.lower() or not location:
+                            raise ProtexiomError(
+                                "Authentification refusée par la centrale "
+                                "(redirection vers error.htm)."
+                            )
+                        target = urljoin(login_url, location)
+                        if urlsplit(target).netloc != urlsplit(base).netloc:
+                            raise ProtexiomError(
+                                f"Redirection hors hôte inattendue : {location!r}"
+                            )
+                        async with auth_session.get(
+                            target,
+                            headers={"Referer": login_url, "Cache-Control": "no-cache"},
+                            allow_redirects=False,
+                        ) as welcome_resp:
+                            if welcome_resp.status != 200:
+                                raise ProtexiomError(
+                                    f"Échec ouverture session ({target}) : "
+                                    f"HTTP {welcome_resp.status}."
+                                )
+                            welcome_html = decode_protexiom_bytes(await welcome_resp.read())
+                        if _is_login_failed(welcome_html):
+                            raise ProtexiomError(
+                                "Authentification refusée par la centrale."
+                            )
+                        if sum(1 for _ in cookie_jar) == 0:
+                            raise ProtexiomError(
+                                "Aucun cookie de session (sid) reçu après redirection."
+                            )
+                    elif resp.status == 200:
+                        post_html = decode_protexiom_bytes(await resp.read())
+                        if _is_login_failed(post_html):
+                            raise ProtexiomError(
+                                "Authentification refusée par la centrale "
+                                "(vérifiez le mot de passe et la carte d'accès)."
+                            )
+                    else:
                         raise ProtexiomError(
                             f"Échec de connexion ({login_path}) : HTTP {resp.status}."
                         )
-                    post_html = decode_protexiom_bytes(await resp.read())
-
-                if _is_login_failed(post_html):
-                    raise ProtexiomError(
-                        "Authentification refusée par la centrale "
-                        "(vérifiez le mot de passe et la carte d'accès)."
-                    )
 
                 yield auth_session, base
             except aiohttp.ClientError as exc:
@@ -564,8 +730,10 @@ class ProtexiomClient:
             finally:
                 for logout_path in _LOGOUT_PATHS:
                     try:
-                        async with auth_session.get(f"{base}{logout_path}") as resp:
-                            if resp.status == 200:
+                        async with auth_session.get(
+                            f"{base}{logout_path}", allow_redirects=False
+                        ) as resp:
+                            if resp.status in (200, 301, 302, 303):
                                 break
                     except Exception:  # noqa: BLE001
                         continue
@@ -595,21 +763,39 @@ class ProtexiomClient:
                 auth_session, base, _PILOTAGE_PATHS
             )
             buttons = _resolve_zone_buttons(normalized, arm=arm, page_html=page_html)
+            input_values = _extract_input_values(page_html)
+            pilotage_url = f"{base}{pilotage_path}"
+            post_headers = {"Referer": pilotage_url, "Origin": base}
             for button in buttons:
                 btn_suffix = button.rsplit("_", 1)[-1].upper()
                 btn_zones = tuple(ch for ch in btn_suffix if ch in {"A", "B", "C"}) or normalized
-                payload = {"hidden": "hidden", button: "1"}
+                payload = {
+                    "hidden": input_values.get("hidden") or "hidden",
+                    button: input_values.get(button.lower()) or "1",
+                }
                 try:
-                    async with auth_session.post(f"{base}{pilotage_path}", data=payload) as resp:
-                        if resp.status != 200:
+                    async with auth_session.post(
+                        pilotage_url,
+                        data=payload,
+                        headers=post_headers,
+                        allow_redirects=False,
+                    ) as resp:
+                        if resp.status in (301, 302, 303):
+                            loc = resp.headers.get("Location", "").lower()
+                            if any(tok in loc for tok in ("login.htm", "error.htm", "default.htm")):
+                                raise ProtexiomError(
+                                    "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
+                                )
+                        elif resp.status == 200:
+                            body = decode_protexiom_bytes(await resp.read())
+                            if _is_login_failed(body):
+                                raise ProtexiomError(
+                                    "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
+                                )
+                        else:
                             raise ProtexiomError(
                                 f"Échec commande {button} sur {pilotage_path} : HTTP {resp.status}."
                             )
-                        body = decode_protexiom_bytes(await resp.read())
-                    if _is_login_failed(body):
-                        raise ProtexiomError(
-                            "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
-                        )
                 except ProtexiomError as exc:
                     if applied_zones:
                         applied_tuple = tuple(sorted(set(applied_zones)))

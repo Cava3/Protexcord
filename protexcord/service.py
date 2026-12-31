@@ -67,12 +67,32 @@ DISK_USAGE_ALERT_PCT = 90.0
 DISK_USAGE_RECOVER_PCT = 85.0
 SYSTEM_CHECK_INTERVAL_SECONDS = 60.0
 
-# Confirmation rapide après armement/désarmement.
-COMMAND_CONFIRM_TIMEOUT_SECONDS = 10.0
-COMMAND_CONFIRM_INTERVAL_SECONDS = 1.0
+# Confirmation rapide après armement/désarmement (intervalle espacé pour limiter les logins sid).
+COMMAND_CONFIRM_TIMEOUT_SECONDS = 12.0
+COMMAND_CONFIRM_INTERVAL_SECONDS = 2.5
+
+# Backoff exponentiel en cas d'échec d'authentification (évite le verrouillage de la centrale).
+AUTH_BACKOFF_BASE_SECONDS = 60.0
+AUTH_BACKOFF_MAX_SECONDS = 1800.0
 
 # Intervalle de tentative de renvoi de la file d'attente réseau.
 QUEUE_FLUSH_INTERVAL_SECONDS = 30.0
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    """Détecte une erreur d'authentification ou de carte nécessitant un backoff."""
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "authentification refusée",
+            "authentification non configurée",
+            "code manquant dans la carte",
+            "coordonnée de carte introuvable",
+            "aucun cookie de session",
+            "error.htm",
+        )
+    )
 
 
 def _load_cyclic_hours(path: Path, default: float) -> float:
@@ -150,6 +170,8 @@ class ServiceRunner:
         self._last_error: str | None = None
         self._consecutive_failures: int = 0
         self._offline_alert_sent: bool = False
+        self._auth_failures: int = 0
+        self._auth_backoff_until: float = 0.0
 
         self._silence_until_epoch: float | None = None
         self._silence_restore_zones: tuple[str, ...] = ()
@@ -317,6 +339,8 @@ class ServiceRunner:
                     return True, status
             except ProtexiomError as exc:
                 logger.debug("Attente confirmation zones : %s", exc)
+                if _is_auth_error(exc):
+                    return False, last_status
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False, last_status
@@ -540,11 +564,16 @@ class ServiceRunner:
                 if self._last_status is not None:
                     current_status = self._last_status
 
-            if current_status is None:
+            if current_status is None or not current_status.zones:
                 detail = f" ({fetch_error})" if fetch_error else ""
+                reason = (
+                    "n'est pas initialisé"
+                    if current_status is None
+                    else "ne contient aucune zone (état non disponible)"
+                )
                 return (
-                    "❌ Mode silence impossible : l'état actuel de la centrale n'est pas "
-                    f"initialisé{detail}.\n"
+                    "❌ Mode silence impossible : l'état actuel de la centrale "
+                    f"{reason}{detail}.\n"
                     "Réessayez dès que la centrale est joignable (`!status`)."
                 )
 
@@ -813,7 +842,11 @@ class ServiceRunner:
         except ProtexiomError as exc:
             logger.warning("Échec lecture détaillée des capteurs : %s", exc)
             self._last_details_fetch = now_monotonic
+            if _is_auth_error(exc):
+                self._record_auth_failure(exc)
             return []
+
+        self._reset_auth_backoff()
 
         self._last_details_fetch = now_monotonic
         previous_elements = self._last_elements
@@ -899,14 +932,66 @@ class ServiceRunner:
             except TimeoutError:
                 pass
 
+    def _record_auth_failure(self, exc: BaseException) -> float:
+        self._auth_failures += 1
+        delay = min(
+            AUTH_BACKOFF_MAX_SECONDS,
+            AUTH_BACKOFF_BASE_SECONDS * (2 ** (self._auth_failures - 1)),
+        )
+        self._auth_backoff_until = time.monotonic() + delay
+        logger.warning(
+            "Erreur d'authentification Protexiom (#%d) : nouvelle tentative dans %.0fs (%s)",
+            self._auth_failures,
+            delay,
+            exc,
+        )
+        return delay
+
+    def _reset_auth_backoff(self) -> None:
+        self._auth_failures = 0
+        self._auth_backoff_until = 0.0
+
     async def _poll_loop(self) -> None:
         logger.info("Démarrage de la boucle de scrutation Protexiom.")
         while not self._stop_event.is_set():
+            now_monotonic = time.monotonic()
+            if now_monotonic < self._auth_backoff_until:
+                wait_s = min(
+                    self.config.poll_interval,
+                    max(1.0, self._auth_backoff_until - now_monotonic),
+                )
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
+                    return
+                except TimeoutError:
+                    continue
+
+            details_due = (
+                self.config.protexiom_fetch_details
+                and self.config.has_auth
+                and (
+                    self._last_elements is None
+                    or (now_monotonic - self._last_details_fetch)
+                    >= self.config.protexiom_details_interval
+                )
+            )
+            fetched_elements_in_cycle = False
+            element_events: list[AlarmEvent] = []
             try:
-                status = await self.client.fetch_status()
+                if details_due:
+                    status, fresh_elements = await self.client.fetch_status_and_elements()
+                    self._last_details_fetch = now_monotonic
+                    previous_elements = self._last_elements
+                    self._last_elements = tuple(fresh_elements)
+                    element_events = diff_elements(previous_elements, self._last_elements)
+                    fetched_elements_in_cycle = True
+                else:
+                    status = await self.client.fetch_status()
             except ProtexiomError as exc:
                 self._consecutive_failures += 1
                 self._last_error = str(exc)
+                if _is_auth_error(exc):
+                    self._record_auth_failure(exc)
                 logger.warning(
                     "Échec lecture Protexiom (%d/%d) : %s",
                     self._consecutive_failures,
@@ -939,10 +1024,12 @@ class ServiceRunner:
                 self._last_error = None
                 self._online = True
                 self._offline_alert_sent = False
+                self._reset_auth_backoff()
 
-                element_events: list[AlarmEvent] = []
-                now_monotonic = time.monotonic()
-                if self._should_fetch_details(previous_status, status, now_monotonic):
+                if (
+                    not fetched_elements_in_cycle
+                    and self._should_fetch_details(previous_status, status, now_monotonic)
+                ):
                     element_events = await self._refresh_elements(now_monotonic)
                 if self._last_elements is not None:
                     status = replace(status, elements=self._last_elements)

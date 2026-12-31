@@ -40,6 +40,8 @@ def active_sensor_sections(status: AlarmStatus) -> list[tuple[str, str]]:
     sections: list[tuple[str, str]] = []
     if status.alarm_elements:
         sections.append(("🚨 Alarme / Autoprotection", ", ".join(status.alarm_elements)))
+    if status.box_fault_elements:
+        sections.append(("🛡️ Autoprotection boîtier", ", ".join(status.box_fault_elements)))
     if status.open_elements:
         sections.append(("🚪 Capteurs ouverts / déclenchés", ", ".join(status.open_elements)))
     if status.low_battery_elements:
@@ -79,7 +81,9 @@ def format_status_text(
         )
         return truncate_message(text, limit=limit)
 
-    if status.has_critical_fault:
+    if not status.zones and not status.faults:
+        title = "❓ *État de l'alarme — Données indisponibles*"
+    elif status.has_critical_fault:
         title = "🚨 *État de l'alarme — Alerte critique*"
     elif status.active_faults:
         title = "⚠️ *État de l'alarme — Défaut détecté*"
@@ -87,6 +91,10 @@ def format_status_text(
         title = "✅ *État de l'alarme — Normal*"
 
     lines = [title]
+    if not status.zones and not status.faults:
+        lines.append(
+            "\nAucune donnée de zone ou de défaut reçue (session expirée ou réponse vide)."
+        )
 
     if status.zones:
         lines.append("\n*Zones*")
@@ -98,7 +106,16 @@ def format_status_text(
         lines.append("\n*Contrôles*")
         for key, faulty in sorted(status.faults.items()):
             label = FAULT_META[key][0] if key in FAULT_META else key
-            lines.append(f"{'🔴' if faulty else '🟢'} {label} : {'DÉFAUT' if faulty else 'OK'}")
+            raw_val = status.raw_fields.get(key, "").lower()
+            if not faulty:
+                state_str = "OK"
+            elif raw_val == "nok_int":
+                state_str = "INTRUSION"
+            elif raw_val == "nok_dom":
+                state_str = "DÉFAUT DOMESTIQUE"
+            else:
+                state_str = "DÉFAUT"
+            lines.append(f"{'🔴' if faulty else '🟢'} {label} : {state_str}")
 
     sensor_sections = active_sensor_sections(status)
     if sensor_sections:
@@ -110,7 +127,11 @@ def format_status_text(
     if status.host:
         meta_lines.append(f"IP centrale : `{status.host}`")
     if status.gsm_signal and status.gsm_signal != "-":
-        meta_lines.append(f"Signal GSM : `{status.gsm_signal}`")
+        gsm_val = status.gsm_signal
+        if gsm_val.lower().startswith("k") and gsm_val[1:].isdigit():
+            meta_lines.append(f"Signal GSM : `{gsm_val[1:]}/5 (hors réseau / NOK)`")
+        else:
+            meta_lines.append(f"Signal GSM : `{gsm_val}`")
     if meta_lines:
         lines.append("")
         lines.extend(meta_lines)
@@ -154,6 +175,8 @@ def format_elements_list(elements: tuple[ElementStatus, ...]) -> str:
         issues: list[str] = []
         if el.tamper_or_alarm:
             issues.append("🚨 alarme/autoprotection")
+        if el.box_fault:
+            issues.append("🛡️ défaut boîtier")
         if el.door_open:
             issues.append("🚪 ouvert/déclenché")
         if el.battery_low:

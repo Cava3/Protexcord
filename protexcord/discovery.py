@@ -8,9 +8,11 @@ import logging
 import re
 import socket
 import subprocess
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
@@ -64,6 +66,7 @@ class DiscoveredAlarm:
     hostname: str | None = None
     active_zones: tuple[str, ...] = ()
     active_faults: tuple[str, ...] = ()
+    auth_required: bool = False
 
     @property
     def url(self) -> str:
@@ -85,6 +88,7 @@ class DiscoveredAlarm:
             "hostname": self.hostname,
             "active_zones": list(self.active_zones),
             "active_faults": list(self.active_faults),
+            "auth_required": self.auth_required,
         }
 
 
@@ -209,6 +213,22 @@ def is_protexiom_status_payload(payload: bytes | str) -> AlarmStatus | None:
     return status
 
 
+def is_protexiom_empty_skeleton(payload: bytes | str) -> bool:
+    """Reconnaît le squelette XML vide retourné par ``/default.htm`` sans cookie ``sid``."""
+    text = payload.decode("utf-8", errors="ignore") if isinstance(payload, bytes) else payload
+    text = re.sub(r"<\?xml[^>]*\?>", "", text.strip(), count=1).strip()
+    if not text:
+        return False
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return False
+    if root.tag.strip().lower() != "response":
+        return False
+    tags = {child.tag.strip().lower(): (child.text or "").strip() for child in root}
+    return "zone0" in tags and "defaut0" in tags and all(v == "" for v in tags.values())
+
+
 def _resolve_hostname_sync(hostname: str) -> str | None:
     try:
         infos = socket.getaddrinfo(hostname, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
@@ -265,16 +285,35 @@ async def probe_candidate(
 ) -> DiscoveredAlarm | None:
     """Interroge ``GET /status.xml`` sur un hôte candidat et vérifie la signature Protexiom."""
     url = f"{_build_base_url(host, port, use_https)}/status.xml"
+    auth_required = False
     try:
         async with session.get(url, allow_redirects=False) as resp:
-            if resp.status != 200:
+            if resp.status == 200:
+                payload = await resp.read()
+                status = is_protexiom_status_payload(payload)
+                if status is None:
+                    return None
+                active_zones = tuple(status.active_zones)
+                active_faults = tuple(status.active_faults)
+            elif resp.status in (301, 302, 303):
+                location = resp.headers.get("Location", "")
+                if "default.htm" not in location.lower():
+                    return None
+                fallback_url = urljoin(url, location)
+                if urlsplit(fallback_url).netloc != urlsplit(url).netloc:
+                    return None
+                async with session.get(fallback_url, allow_redirects=False) as fb_resp:
+                    if fb_resp.status != 200:
+                        return None
+                    fb_payload = await fb_resp.read()
+                if not is_protexiom_empty_skeleton(fb_payload):
+                    return None
+                auth_required = True
+                active_zones = ()
+                active_faults = ()
+            else:
                 return None
-            payload = await resp.read()
     except (aiohttp.ClientError, TimeoutError, OSError):
-        return None
-
-    status = is_protexiom_status_payload(payload)
-    if status is None:
         return None
 
     return DiscoveredAlarm(
@@ -285,8 +324,9 @@ async def probe_candidate(
         mac=mac,
         vendor=vendor,
         hostname=hostname,
-        active_zones=tuple(status.active_zones),
-        active_faults=tuple(status.active_faults),
+        active_zones=active_zones,
+        active_faults=active_faults,
+        auth_required=auth_required,
     )
 
 

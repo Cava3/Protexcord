@@ -18,6 +18,7 @@ venv/
 !.env.example
 card.json
 *.local
+todo.md
 
 # IDE / OS
 .vscode/

@@ -27,8 +27,8 @@ FAULT_META: dict[str, tuple[str, Severity, NotificationType]] = {
     "defaut0": ("Piles", Severity.WARNING, NotificationType.BATTERY),
     "defaut1": ("Liaisons radio", Severity.WARNING, NotificationType.RADIO),
     "defaut2": ("Ouverture (porte / fenêtre)", Severity.WARNING, NotificationType.SENSOR),
-    "defaut3": ("Intrusion / Autoprotection", Severity.CRITICAL, NotificationType.ALARM),
-    "defaut4": ("Défaut global / Alarme / GSM", Severity.CRITICAL, NotificationType.ALARM),
+    "defaut3": ("Alarme / Intrusion", Severity.CRITICAL, NotificationType.ALARM),
+    "defaut4": ("Autoprotection boîtier", Severity.CRITICAL, NotificationType.ALARM),
 }
 
 
@@ -42,6 +42,7 @@ class ElementStatus:
     door_open: bool = False
     tamper_or_alarm: bool = False
     element_id: str | None = None
+    box_fault: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,14 +97,20 @@ class AlarmStatus:
         return [el.name for el in self.elements if el.tamper_or_alarm]
 
     @property
+    def box_fault_elements(self) -> list[str]:
+        return [el.name for el in self.elements if el.box_fault]
+
+    @property
     def has_critical_fault(self) -> bool:
         for key, faulty in self.faults.items():
             if not faulty:
                 continue
+            if self.raw_fields.get(key, "").lower() == "nok_int":
+                return True
             _, sev, _ = FAULT_META.get(key, (key, Severity.WARNING, NotificationType.ALARM))
             if sev == Severity.CRITICAL:
                 return True
-        return any(el.tamper_or_alarm for el in self.elements)
+        return any(el.tamper_or_alarm or el.box_fault for el in self.elements)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,12 +174,21 @@ def diff_statuses(previous: AlarmStatus | None, current: AlarmStatus) -> list[Al
             key, (key, Severity.WARNING, NotificationType.ALARM)
         )
         if new_val:
+            raw_val = current.raw_fields.get(key, "").lower()
+            sev = active_severity
+            if raw_val == "nok_int":
+                sev = Severity.CRITICAL
+                detail_val = "intrusion / `nok_int`"
+            elif raw_val == "nok_dom":
+                detail_val = "défaut domestique / `nok_dom`"
+            else:
+                detail_val = f"`{raw_val or 'nok'}`"
             events.append(
                 AlarmEvent(
                     code=f"{key}_nok",
                     title=f"Alerte : {label}",
-                    description=f"Défaut détecté sur **{label}** (`{key}` = `nok`).",
-                    severity=active_severity,
+                    description=f"Défaut détecté sur **{label}** (`{key}` = {detail_val}).",
+                    severity=sev,
                     timestamp=now,
                     notif_type=notif_type,
                 )
@@ -320,6 +336,30 @@ def diff_elements(
                         code="sensor_alarm_cleared",
                         title=f"Fin d'alarme capteur : {name}",
                         description=f"L'alerte sur **{name}** est levée.",
+                        severity=Severity.RECOVERY,
+                        timestamp=timestamp,
+                        notif_type=NotificationType.ALARM,
+                    )
+                )
+
+        if old_el.box_fault != new_el.box_fault:
+            if new_el.box_fault:
+                events.append(
+                    AlarmEvent(
+                        code="box_fault",
+                        title=f"Autoprotection boîtier : {name}",
+                        description=f"Défaut d'autoprotection boîtier détecté sur **{name}**.",
+                        severity=Severity.CRITICAL,
+                        timestamp=timestamp,
+                        notif_type=NotificationType.ALARM,
+                    )
+                )
+            else:
+                events.append(
+                    AlarmEvent(
+                        code="box_fault_cleared",
+                        title=f"Autoprotection boîtier rétablie : {name}",
+                        description=f"Le boîtier de **{name}** est redevenu normal.",
                         severity=Severity.RECOVERY,
                         timestamp=timestamp,
                         notif_type=NotificationType.ALARM,
