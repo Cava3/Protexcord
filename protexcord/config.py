@@ -22,6 +22,7 @@ REQUIRED_CARD_COORDINATES: tuple[str, ...] = tuple(
 _CARD_CODE_RE = re.compile(r"^\d{4}$")
 _E164_CLEAN_RE = re.compile(r"[\s.\-()]")
 _E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 class ConfigError(ValueError):
@@ -159,6 +160,50 @@ def _parse_connection_mode(raw: str | None) -> ConnectionMode:
         "PROTEXIOM_CONNECTION_MODE doit valoir 'direct' ou 'network' "
         f"(reçu : {raw!r})."
     )
+
+
+def normalize_ngrok_domain(raw: str) -> str:
+    """Normalise un domaine statique ou une URL permanente ngrok en nom d'hôte nu."""
+    value = raw.strip()
+    if not value:
+        raise ConfigError("NGROK_DOMAIN ne peut pas être vide.")
+
+    if "://" in value:
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            raise ConfigError(
+                f"NGROK_DOMAIN utilise un schéma non supporté ({scheme!r}) : "
+                "utilisez un domaine nu ou https://."
+            )
+    else:
+        parsed = urlsplit(f"https://{value}")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"NGROK_DOMAIN invalide (port incorrect) : {raw!r}.") from exc
+    if port is not None:
+        raise ConfigError(
+            f"NGROK_DOMAIN ne doit pas contenir de port (reçu : {raw!r}). "
+            "Exemple valide : mon-pi.ngrok-free.app."
+        )
+
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host or "." not in host or any(ch.isspace() for ch in host):
+        raise ConfigError(
+            f"NGROK_DOMAIN invalide (reçu : {raw!r}). "
+            "Exemple valide : mon-pi.ngrok-free.app."
+        )
+
+    labels = host.split(".")
+    if not all(_DOMAIN_LABEL_RE.match(label) for label in labels):
+        raise ConfigError(
+            f"NGROK_DOMAIN invalide (caractères ou format incorrects) : {raw!r}. "
+            "Exemple valide : mon-pi.ngrok-free.app."
+        )
+
+    return host
 
 
 def _normalize_webhook_path(raw: str) -> str:
@@ -405,7 +450,8 @@ class Config:
             os.environ.get("NGROK_API_URL", "http://127.0.0.1:4040").strip().rstrip("/")
             or "http://127.0.0.1:4040"
         )
-        ngrok_domain = os.environ.get("NGROK_DOMAIN", "").strip() or None
+        raw_ngrok_domain = os.environ.get("NGROK_DOMAIN", "").strip()
+        ngrok_domain = normalize_ngrok_domain(raw_ngrok_domain) if raw_ngrok_domain else None
         ngrok_check_interval = _parse_float(
             "NGROK_CHECK_INTERVAL", os.environ.get("NGROK_CHECK_INTERVAL"), 15.0, minimum=5.0
         )

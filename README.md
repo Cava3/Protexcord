@@ -46,7 +46,7 @@ Pendant l'installation, le script vous demandera :
 1. Le **mode de connexion** à la centrale : **Connexion directe** (Ethernet dédié sur `eth0` + serveur DHCP `dnsmasq`) ou **Via le réseau existant** (centrale déjà branchée sur votre box/routeur).
 2. Le ou les **canaux de notification** : Discord uniquement, WhatsApp (Twilio + ngrok) uniquement, ou les deux.
 3. Si **Discord** est activé : token du bot, type de cible (`channel` ou `user`), ID numérique.
-4. Si **WhatsApp** est activé : `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, numéro expéditeur (`TWILIO_WHATSAPP_FROM`), destinataires E.164 (`WHATSAPP_RECIPIENTS`), `TWILIO_CONTENT_SID` optionnel, `authtoken` ngrok et domaine statique ngrok optionnel.
+4. Si **WhatsApp** est activé : `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, numéro expéditeur (`TWILIO_WHATSAPP_FROM`), destinataires E.164 (`WHATSAPP_RECIPIENTS`), `TWILIO_CONTENT_SID` optionnel, `authtoken` ngrok et, si vous le souhaitez, l'**URL permanente** (domaine statique gratuit ngrok, ex. `mon-pi.ngrok-free.app` ou `https://mon-pi.ngrok-free.app`).
 5. **Centrale Somfy Protexiom** :
    - En mode **direct** : IP fixe/URL optionnelle (laissez vide pour l'auto-découverte DHCP).
    - En mode **réseau existant** : détection automatique sur le réseau local, puis choix d'une centrale détectée ou saisie directe d'une IP / nom d'hôte / lien de l'interface.

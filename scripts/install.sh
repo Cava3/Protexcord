@@ -255,6 +255,23 @@ print(f"{host}\t{port}\t{'true' if use_https else 'false'}")
 PYEOF
 }
 
+normalize_ngrok_domain_py() {
+  local raw_domain="$1"
+  RAW_NGROK_DOMAIN="$raw_domain" "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF'
+import os
+import sys
+from protexcord.config import ConfigError, normalize_ngrok_domain
+
+try:
+    domain = normalize_ngrok_domain(os.environ["RAW_NGROK_DOMAIN"])
+except ConfigError as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+
+print(domain)
+PYEOF
+}
+
 check_protexiom_reachable() {
   local host="$1"
   local port="$2"
@@ -649,7 +666,27 @@ if [[ "$WHATSAPP_ENABLED" == "true" ]]; then
       warn "Le token ngrok est obligatoire pour exposer le webhook Twilio."
     fi
   done
-  NGROK_DOMAIN="$(prompt_value "Domaine statique ngrok (optionnel, ex. mon-pi.ngrok-free.app)" "")"
+  echo ""
+  info "URL permanente ngrok (recommandé)"
+  echo "  ngrok offre un domaine statique gratuit (ex. mon-pi.ngrok-free.app ou .ngrok-free.dev)"
+  echo "  à récupérer dans votre tableau de bord ngrok (menu Domains)."
+  echo "  S'il est renseigné, votre URL webhook Twilio ne changera plus après redémarrage."
+  if is_yes "$(prompt_value "Configurer une URL permanente (domaine statique ngrok) ? (o/n)" "o")"; then
+    while true; do
+      RAW_NGROK_DOMAIN="$(prompt_value "Domaine ou URL permanente ngrok (vide = URL temporaire)" "")"
+      if [[ -z "$RAW_NGROK_DOMAIN" ]]; then
+        NGROK_DOMAIN=""
+        break
+      fi
+      if NORMALIZED_DOMAIN="$(normalize_ngrok_domain_py "$RAW_NGROK_DOMAIN")"; then
+        NGROK_DOMAIN="$NORMALIZED_DOMAIN"
+        info "Domaine permanent ngrok configuré : ${NGROK_DOMAIN}"
+        info "URL webhook Twilio permanente : https://${NGROK_DOMAIN}/webhooks/twilio/whatsapp"
+        break
+      fi
+      warn "Domaine ngrok invalide. Exemples valides : mon-pi.ngrok-free.app ou https://mon-pi.ngrok-free.app"
+    done
+  fi
 fi
 
 echo ""

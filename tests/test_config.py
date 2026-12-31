@@ -11,6 +11,7 @@ from protexcord.config import (
     REQUIRED_CARD_COORDINATES,
     Config,
     ConfigError,
+    normalize_ngrok_domain,
     parse_protexiom_endpoint,
 )
 
@@ -351,4 +352,56 @@ def test_load_env_file_unescapes_double_quoted_secret(
     monkeypatch.delenv("PROTEXIOM_PASSWORD", raising=False)
     load_env_file(env_file)
     assert os.environ["PROTEXIOM_PASSWORD"] == 'p@ss"w\\rd #1 $x'
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("mon-pi.ngrok-free.app", "mon-pi.ngrok-free.app"),
+        ("  Mon-Pi.Ngrok-Free.Dev.  ", "mon-pi.ngrok-free.dev"),
+        ("https://mon-pi.ngrok-free.app", "mon-pi.ngrok-free.app"),
+        ("https://mon-pi.ngrok-free.app/", "mon-pi.ngrok-free.app"),
+        (
+            "https://mon-pi.ngrok-free.app/webhooks/twilio/whatsapp",
+            "mon-pi.ngrok-free.app",
+        ),
+        ("http://alarm.example.com/path", "alarm.example.com"),
+    ],
+)
+def test_normalize_ngrok_domain_valid(raw: str, expected: str) -> None:
+    assert normalize_ngrok_domain(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "localhost",
+        "ftp://mon-pi.ngrok-free.app",
+        "https://",
+        "mon-pi.ngrok-free.app:8080",
+        "mon pi.ngrok-free.app",
+        "-bad.ngrok-free.app",
+        "bad-.ngrok-free.app",
+        "bad_host.ngrok-free.app",
+    ],
+)
+def test_normalize_ngrok_domain_invalid(raw: str) -> None:
+    with pytest.raises(ConfigError, match="NGROK_DOMAIN"):
+        normalize_ngrok_domain(raw)
+
+
+def test_from_env_normalizes_ngrok_domain(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("NGROK_DOMAIN", "https://Mon-Pi.ngrok-free.app/webhooks/twilio/whatsapp")
+    cfg = Config.from_env(require_notifiers=False, require_auth=False)
+    assert cfg.ngrok_domain == "mon-pi.ngrok-free.app"
+
+
+def test_from_env_rejects_invalid_ngrok_domain(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("NGROK_DOMAIN", "https://mon-pi.ngrok-free.app:8080")
+    with pytest.raises(ConfigError, match="NGROK_DOMAIN"):
+        Config.from_env(require_notifiers=False, require_auth=False)
 
