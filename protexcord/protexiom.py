@@ -784,13 +784,13 @@ class ProtexiomClient:
                             loc = resp.headers.get("Location", "").lower()
                             if any(tok in loc for tok in ("login.htm", "error.htm", "default.htm")):
                                 raise ProtexiomError(
-                                    "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
+                                    "Session expirée ou refusée lors de l'envoi de la commande."
                                 )
                         elif resp.status == 200:
                             body = decode_protexiom_bytes(await resp.read())
                             if _is_login_failed(body):
                                 raise ProtexiomError(
-                                    "Session expirée ou refusée lors de l'envoi de la commande d'alarme."
+                                    "Session expirée ou refusée lors de l'envoi de la commande."
                                 )
                         else:
                             raise ProtexiomError(
